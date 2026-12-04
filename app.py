@@ -41,6 +41,7 @@ from face_utils import (
     save_face_sample_from_frame,
 )
 from train_model import train_model
+from download_models import ensure_models
 from ui_components import (
     inject_academic_theme,
     render_header,
@@ -58,7 +59,22 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+@st.cache_resource(show_spinner="Downloading face recognition ONNX models (first startup)...")
+def _bootstrap_models():
+    if not sface_models_available():
+        return ensure_models()
+    return True
+
+
+def _get_teacher_pin():
+    try:
+        return str(st.secrets["FACEATTEND_TEACHER_PIN"])
+    except Exception:
+        return TEACHER_PIN
+
+
 init_db()
+_bootstrap_models()
 inject_academic_theme()
 
 
@@ -361,7 +377,7 @@ else:
             st.subheader("Enter Faculty Passcode")
             pin_input = st.text_input("Passcode", type="password", placeholder="Enter teacher PIN")
             if st.button("Unlock Teacher Portal", type="primary"):
-                if pin_input == TEACHER_PIN:
+                if pin_input == _get_teacher_pin():
                     st.session_state["teacher_authenticated"] = True
                     st.rerun()
                 else:
