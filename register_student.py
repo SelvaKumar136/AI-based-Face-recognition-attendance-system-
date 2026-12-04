@@ -1,22 +1,48 @@
 """
 register_student.py
 
-Run this once per new student. It:
-1. Asks for roll number + name
-2. Adds them to the SQLite database (gets back a unique label_id)
-3. Opens the webcam and captures face samples, saving them under
-   dataset/<label_id>_<roll_no>/
+Enroll a new student (or capture additional samples for an existing student).
+Uses YuNet + SFace alignment when ONNX models are available, or falls back to
+Haar Cascade grayscale crops. Captures are throttled by CAPTURE_INTERVAL_SEC so
+slight head movement yields diverse angles rather than duplicate frames.
 
 Usage:
     python register_student.py
 """
 
 import os
+import time
 import cv2
 
-from config import DATASET_DIR, SAMPLES_PER_STUDENT
+from config import DATASET_DIR, SAMPLES_PER_STUDENT, CAPTURE_INTERVAL_SEC
 from database import init_db, add_student, get_student_by_roll
-from face_utils import detect_faces, preprocess_face
+from face_utils import (
+    sface_models_available,
+    create_yunet_detector,
+    create_sface_recognizer,
+    detect_faces_yunet,
+    detect_faces,
+    preprocess_face,
+)
+
+
+def _next_sample_index(student_dir):
+    """Return the next numeric filename index so new captures never overwrite existing ones."""
+    existing = []
+    for fname in os.listdir(student_dir):
+        stem, ext = os.path.splitext(fname)
+        if ext.lower() in (".jpg", ".png") and stem.isdigit():
+            existing.append(int(stem))
+    return max(existing, default=0)
+
+
+def _pose_hint(captured, target):
+    ratio = captured / max(1, target)
+    if ratio < 0.33:
+        return "Look straight at the camera"
+    if ratio < 0.66:
+        return "Turn head slightly left & right"
+    return "Tilt slightly up/down & smile"
 
 
 def register_student():
@@ -42,42 +68,79 @@ def register_student():
     student_dir = os.path.join(DATASET_DIR, f"{label_id}_{roll_no}")
     os.makedirs(student_dir, exist_ok=True)
 
-    # Count existing images to continue numbering seamlessly
-    existing_files = [f for f in os.listdir(student_dir) if f.lower().endswith((".jpg", ".png"))]
-    start_count = len(existing_files)
-    target_count = start_count + SAMPLES_PER_STUDENT
+    use_sface = sface_models_available()
+    detector = create_yunet_detector() if use_sface else None
+    sface = create_sface_recognizer() if use_sface else None
+    engine_label = "YuNet + SFace (color aligned)" if use_sface else "Haar Cascade (grayscale)"
 
-    print(f"Existing samples: {start_count}. Capturing {SAMPLES_PER_STUDENT} more (Target: {target_count}).")
-    print("Opening webcam... Look at the camera. Move your head slightly for varied angles.")
-    print("Press 'q' at any time to stop early.\n")
+    next_idx = _next_sample_index(student_dir)
+    captured = 0
+
+    print(f"Engine: {engine_label}")
+    print(f"Capturing {SAMPLES_PER_STUDENT} varied samples (every {CAPTURE_INTERVAL_SEC}s).")
+    print("Move your head gently for better recognition across angles. Press 'q' to stop early.\n")
 
     cap = cv2.VideoCapture(0)
-
     if not cap.isOpened():
         print("ERROR: Could not access webcam. Check your camera connection/permissions.")
         return
 
-    count = start_count
-    while count < target_count:
+    last_capture_time = 0.0
+    while captured < SAMPLES_PER_STUDENT:
         ok, frame = cap.read()
         if not ok:
             break
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        faces = detect_faces(gray)
+        now = time.monotonic()
+        hint = _pose_hint(captured, SAMPLES_PER_STUDENT)
 
-        for box in faces:
-            face = preprocess_face(gray, box)
-            count += 1
-            sample_path = os.path.join(student_dir, f"{count}.jpg")
-            cv2.imwrite(sample_path, face)
+        if use_sface:
+            faces = detect_faces_yunet(detector, frame)
+            if len(faces) > 0:
+                face_row = faces[0]
+                x, y, w, h = [int(v) for v in face_row[:4]]
+                if now - last_capture_time >= CAPTURE_INTERVAL_SEC:
+                    aligned = sface.alignCrop(frame, face_row)
+                    next_idx += 1
+                    captured += 1
+                    cv2.imwrite(os.path.join(student_dir, f"{next_idx}.jpg"), aligned)
+                    last_capture_time = now
 
-            x, y, w, h = box
-            cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
-            cv2.putText(frame, f"Samples: {count}/{target_count}",
-                        (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-            break  # only take one face per frame to avoid duplicates from background faces
+                cv2.rectangle(frame, (x, y), (x + w, y + h), (22, 163, 74), 2)
+                cv2.putText(
+                    frame,
+                    f"Samples: {captured}/{SAMPLES_PER_STUDENT}",
+                    (x, max(25, y - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (22, 163, 74),
+                    2,
+                )
+        else:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            faces = detect_faces(gray)
+            if len(faces) > 0:
+                box = faces[0]
+                x, y, w, h = box
+                if now - last_capture_time >= CAPTURE_INTERVAL_SEC:
+                    face = preprocess_face(gray, box)
+                    next_idx += 1
+                    captured += 1
+                    cv2.imwrite(os.path.join(student_dir, f"{next_idx}.jpg"), face)
+                    last_capture_time = now
 
+                cv2.rectangle(frame, (x, y), (x + w, y + h), (22, 163, 74), 2)
+                cv2.putText(
+                    frame,
+                    f"Samples: {captured}/{SAMPLES_PER_STUDENT}",
+                    (x, max(25, y - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (22, 163, 74),
+                    2,
+                )
+
+        cv2.putText(frame, hint, (16, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
         cv2.imshow("Registering Face - press q to stop", frame)
         if cv2.waitKey(1) & 0xFF == ord("q"):
             break
@@ -85,8 +148,8 @@ def register_student():
     cap.release()
     cv2.destroyAllWindows()
 
-    print(f"\nDone. Captured {count} samples for {name}.")
-    print("Next step: run `python train_model.py` to (re)train the recognizer.")
+    print(f"\nDone. Captured {captured} new samples for {name} (saved in {student_dir}).")
+    print("Next step: run `python train_model.py` to update the recognition model.")
 
 
 if __name__ == "__main__":

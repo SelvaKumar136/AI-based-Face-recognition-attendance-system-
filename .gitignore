@@ -10,6 +10,9 @@ dataset/*
 trainer/*
 !trainer/.gitkeep
 
+models/*
+!models/.gitkeep
+
 # SQLite database & CSV exports
 *.db
 exports/*

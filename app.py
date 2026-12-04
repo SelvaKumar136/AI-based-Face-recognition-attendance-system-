@@ -1,1167 +1,768 @@
 """
-app.py  –  Attendance360 Professional Dashboard
-A polished, SaaS-grade Streamlit dashboard for the AI Face Recognition Attendance System.
+app.py — FaceAttend Campus Attendance Portal
+Dual-portal Streamlit application:
+  - Student Portal: Browser Face Check-In kiosk + personal attendance lookup
+  - Teacher Portal: PIN-protected analytics, reports, browser enrollment & model training
 """
 
+import html
 import os
-from datetime import date, datetime, timedelta
+import shutil
+import sqlite3
+from datetime import date, datetime
+
+import altair as alt
+import cv2
+import numpy as np
 import pandas as pd
 import streamlit as st
 
-from config import EXPORTS_DIR
+from config import INSTITUTE_NAME, TEACHER_PIN, DATASET_DIR, EXPORTS_DIR
 from database import (
     init_db,
+    add_student,
     get_all_students,
+    get_student_by_roll,
     get_attendance_for_date,
+    get_attendance_for_student,
     get_all_attendance,
+    get_daily_attendance_counts,
+    mark_attendance,
+    already_marked_today,
+    update_student,
+    delete_student,
+)
+from face_utils import (
+    sface_models_available,
+    load_embeddings,
+    load_recognizer,
+    format_confidence,
+    recognize_face_in_frame,
+    save_face_sample_from_frame,
+)
+from train_model import train_model
+from ui_components import (
+    inject_academic_theme,
+    render_header,
+    render_kpi_grid,
+    build_student_row_html,
+    render_panel,
+    render_panel_header_inline,
 )
 
-# ── Page config must be FIRST ──────────────────────────────────────────────────
+# ── Page Config ────────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="FaceAttend – AI Attendance System",
+    page_title=f"FaceAttend — {INSTITUTE_NAME}",
     page_icon="🎓",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 init_db()
+inject_academic_theme()
 
-# ── GLOBAL CSS ─────────────────────────────────────────────────────────────────
-st.markdown("""
-<style>
-/* ── Lock sidebar open: hide only the collapse (X) button inside the sidebar ── */
-[data-testid="stSidebarCollapseButton"] { display: none !important; }
-section[data-testid="stSidebar"] {
-    min-width: 268px !important;
-    max-width: 268px !important;
-    transform: none !important;
-    visibility: visible !important;
-}
-/* Also hide the collapsed-state arrow (appears when sidebar is fully closed) */
-[data-testid="collapsedControl"] button { opacity: 0 !important; pointer-events: none !important; }
-</style>
-""", unsafe_allow_html=True)
 
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap');
+def _active_engine_status():
+    labels, _ = load_embeddings()
+    if sface_models_available() and labels is not None and len(labels) > 0:
+        return "YuNet + SFace Active", f"128-D embeddings ({len(labels)} enrolled)"
+    if load_recognizer() is not None:
+        return "Haar + LBPH Fallback", "Legacy model loaded"
+    return "Model Not Trained", "Enroll students & train model"
 
-/* ─── Variables ─── */
-:root {
-    --navy:       #0a0e1a;
-    --card:       #111827;
-    --card2:      #1a2235;
-    --border:     #1f2d45;
-    --blue:       #3b82f6;
-    --blue-glow:  rgba(59,130,246,0.18);
-    --green:      #22c55e;
-    --red:        #ef4444;
-    --amber:      #f59e0b;
-    --purple:     #8b5cf6;
-    --cyan:       #06b6d4;
-    --text:       #f1f5f9;
-    --muted:      #64748b;
-    --muted2:     #94a3b8;
-    --white:      #ffffff;
-    --sidebar-w:  260px;
-}
 
-/* ─── Reset ─── */
-html, body, [class*="css"], .stApp {
-    font-family: 'Inter', sans-serif !important;
-    background: var(--navy) !important;
-    color: var(--text) !important;
-}
+def _sample_count(label_id, roll_no):
+    student_dir = os.path.join(DATASET_DIR, f"{label_id}_{roll_no}")
+    if not os.path.isdir(student_dir):
+        return 0
+    return sum(1 for f in os.listdir(student_dir) if f.lower().endswith((".jpg", ".png")))
 
-/* ─── Hide Streamlit chrome ─── */
-#MainMenu, footer, header { visibility: hidden; }
-.block-container { padding: 0 !important; max-width: 100% !important; }
-[data-testid="stAppViewContainer"] { background: var(--navy); }
-[data-testid="stSidebar"] {
-    background: #0d1526 !important;
-    border-right: 1px solid var(--border) !important;
-    padding: 0 !important;
-}
-[data-testid="stSidebar"] > div:first-child { padding: 0 !important; }
 
-/* ─── Sidebar branding ─── */
-.sidebar-brand {
-    padding: 28px 24px 20px;
-    border-bottom: 1px solid var(--border);
-    margin-bottom: 8px;
-}
-.sidebar-logo {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin-bottom: 6px;
-}
-.sidebar-logo-icon {
-    width: 36px; height: 36px;
-    background: linear-gradient(135deg, var(--blue), var(--purple));
-    border-radius: 10px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 18px;
-    box-shadow: 0 4px 14px rgba(59,130,246,0.4);
-}
-.sidebar-logo-text {
-    font-size: 1.2rem;
-    font-weight: 800;
-    color: var(--white);
-    letter-spacing: -0.3px;
-}
-.sidebar-logo-sub {
-    font-size: 0.7rem;
-    color: var(--muted);
-    font-weight: 500;
-    letter-spacing: 0.5px;
-    text-transform: uppercase;
-}
+def _next_sample_index(student_dir):
+    if not os.path.isdir(student_dir):
+        return 0
+    existing = []
+    for fname in os.listdir(student_dir):
+        stem, ext = os.path.splitext(fname)
+        if ext.lower() in (".jpg", ".png") and stem.isdigit():
+            existing.append(int(stem))
+    return max(existing, default=0)
 
-/* ─── Sidebar nav links ─── */
-.sidebar-nav { padding: 8px 12px; }
-.sidebar-section-label {
-    font-size: 0.65rem;
-    font-weight: 700;
-    color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 1px;
-    padding: 12px 12px 6px;
-}
-.nav-link {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 14px;
-    border-radius: 10px;
-    font-size: 0.88rem;
-    font-weight: 500;
-    color: var(--muted2);
-    cursor: pointer;
-    transition: all 0.18s ease;
-    margin-bottom: 2px;
-    text-decoration: none;
-}
-.nav-link:hover { background: rgba(59,130,246,0.1); color: var(--white); }
-.nav-link.active {
-    background: linear-gradient(90deg, rgba(59,130,246,0.2), rgba(139,92,246,0.1));
-    color: var(--white);
-    border: 1px solid rgba(59,130,246,0.25);
-    font-weight: 600;
-}
-.nav-link .icon { font-size: 1rem; min-width: 20px; }
 
-/* ─── Sidebar status ─── */
-.sidebar-status {
-    margin: 16px 16px 0;
-    background: rgba(34,197,94,0.1);
-    border: 1px solid rgba(34,197,94,0.25);
-    border-radius: 10px;
-    padding: 12px 14px;
-}
-.status-dot {
-    display: inline-block;
-    width: 8px; height: 8px;
-    background: var(--green);
-    border-radius: 50%;
-    margin-right: 6px;
-    animation: blink 2s infinite;
-}
-@keyframes blink {
-    0%,100% { opacity: 1; }
-    50% { opacity: 0.3; }
-}
-.status-text { font-size: 0.78rem; font-weight: 600; color: var(--green); }
-.status-sub { font-size: 0.72rem; color: var(--muted); margin-top: 3px; }
+def _decode_uploaded_image(uploaded_file):
+    if uploaded_file is None:
+        return None
+    raw_bytes = np.frombuffer(uploaded_file.getvalue(), dtype=np.uint8)
+    return cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
 
-/* ─── Sidebar footer ─── */
-.sidebar-footer {
-    position: absolute;
-    bottom: 0; left: 0; right: 0;
-    padding: 16px;
-    border-top: 1px solid var(--border);
-    background: #0d1526;
-}
-.sidebar-user {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-}
-.sidebar-avatar {
-    width: 32px; height: 32px;
-    background: linear-gradient(135deg, var(--blue), var(--purple));
-    border-radius: 8px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 0.8rem; font-weight: 700; color: white;
-}
-.sidebar-user-name { font-size: 0.82rem; font-weight: 600; color: var(--text); }
-.sidebar-user-role { font-size: 0.7rem; color: var(--muted); }
 
-/* ─── Top bar ─── */
-.topbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 18px 32px;
-    border-bottom: 1px solid var(--border);
-    background: rgba(13,21,38,0.95);
-    backdrop-filter: blur(12px);
-    margin-bottom: 0;
-}
-.topbar-left { }
-.topbar-page-title {
-    font-size: 1.35rem;
-    font-weight: 800;
-    color: var(--white);
-    letter-spacing: -0.3px;
-}
-.topbar-breadcrumb {
-    font-size: 0.76rem;
-    color: var(--muted);
-    margin-top: 1px;
-}
-.topbar-right {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-}
-.topbar-time {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 6px 14px;
-    font-size: 0.8rem;
-    font-weight: 600;
-    color: var(--muted2);
-    font-variant-numeric: tabular-nums;
-}
-.topbar-badge {
-    background: rgba(34,197,94,0.1);
-    border: 1px solid rgba(34,197,94,0.3);
-    color: var(--green);
-    padding: 5px 12px;
-    border-radius: 20px;
-    font-size: 0.75rem;
-    font-weight: 700;
-    display: flex;
-    align-items: center;
-    gap: 5px;
-}
+def _save_export_csv(df, filename):
+    path = os.path.join(EXPORTS_DIR, filename)
+    df.to_csv(path, index=False)
+    return path
 
-/* ─── Main content area ─── */
-.main-content { padding: 28px 32px; }
 
-/* ─── KPI Cards ─── */
-.kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 18px;
-    margin-bottom: 28px;
-}
-.kpi-card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 22px 24px;
-    position: relative;
-    overflow: hidden;
-    transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s;
-}
-.kpi-card:hover {
-    transform: translateY(-3px);
-    box-shadow: 0 8px 32px rgba(0,0,0,0.4);
-}
-.kpi-card.blue  { border-left: 3px solid var(--blue); }
-.kpi-card.green { border-left: 3px solid var(--green); }
-.kpi-card.red   { border-left: 3px solid var(--red); }
-.kpi-card.purple{ border-left: 3px solid var(--purple); }
-.kpi-card.amber { border-left: 3px solid var(--amber); }
-.kpi-card.cyan  { border-left: 3px solid var(--cyan); }
-
-.kpi-glow {
-    position: absolute;
-    top: -20px; right: -20px;
-    width: 80px; height: 80px;
-    border-radius: 50%;
-    opacity: 0.12;
-}
-.kpi-card.blue  .kpi-glow { background: var(--blue); }
-.kpi-card.green .kpi-glow { background: var(--green); }
-.kpi-card.red   .kpi-glow { background: var(--red); }
-.kpi-card.purple .kpi-glow { background: var(--purple); }
-
-.kpi-top {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    margin-bottom: 14px;
-}
-.kpi-icon-wrap {
-    width: 40px; height: 40px;
-    border-radius: 10px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 1.1rem;
-}
-.kpi-card.blue  .kpi-icon-wrap { background: rgba(59,130,246,0.15); }
-.kpi-card.green .kpi-icon-wrap { background: rgba(34,197,94,0.12); }
-.kpi-card.red   .kpi-icon-wrap { background: rgba(239,68,68,0.12); }
-.kpi-card.purple .kpi-icon-wrap { background: rgba(139,92,246,0.12); }
-
-.kpi-trend {
-    font-size: 0.72rem;
-    font-weight: 600;
-    padding: 3px 8px;
-    border-radius: 6px;
-}
-.kpi-trend.up   { background: rgba(34,197,94,0.1);  color: var(--green); }
-.kpi-trend.down { background: rgba(239,68,68,0.1);  color: var(--red); }
-.kpi-trend.neu  { background: rgba(100,116,139,0.1); color: var(--muted2); }
-
-.kpi-value {
-    font-size: 2.4rem;
-    font-weight: 900;
-    color: var(--white);
-    line-height: 1;
-    letter-spacing: -1px;
-    margin-bottom: 4px;
-}
-.kpi-label {
-    font-size: 0.78rem;
-    color: var(--muted);
-    font-weight: 500;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-}
-.kpi-sublabel {
-    font-size: 0.72rem;
-    color: var(--muted);
-    margin-top: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border);
-}
-.kpi-sublabel b { color: var(--muted2); }
-
-/* ─── Section layouts ─── */
-.section-card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    overflow: hidden;
-    margin-bottom: 22px;
-}
-.section-card-header {
-    padding: 18px 24px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-}
-.section-card-title {
-    font-size: 0.95rem;
-    font-weight: 700;
-    color: var(--white);
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-.section-card-title .dot {
-    width: 7px; height: 7px;
-    border-radius: 50%;
-    background: var(--blue);
-    animation: blink 2s infinite;
-}
-.section-card-body { padding: 20px 24px; }
-.section-badge {
-    background: rgba(59,130,246,0.1);
-    border: 1px solid rgba(59,130,246,0.2);
-    color: #93c5fd;
-    font-size: 0.72rem;
-    font-weight: 600;
-    padding: 3px 10px;
-    border-radius: 6px;
-}
-
-/* ─── Attendance row cards ─── */
-.att-row {
-    display: flex;
-    align-items: center;
-    padding: 12px 16px;
-    border-radius: 10px;
-    margin-bottom: 6px;
-    background: var(--card2);
-    border: 1px solid var(--border);
-    transition: background 0.15s;
-}
-.att-row:hover { background: #1f2d45; }
-.att-avatar {
-    width: 38px; height: 38px;
-    border-radius: 10px;
-    background: linear-gradient(135deg, var(--blue), var(--purple));
-    display: flex; align-items: center; justify-content: center;
-    font-size: 0.85rem; font-weight: 700; color: white;
-    flex-shrink: 0; margin-right: 14px;
-}
-.att-name { font-size: 0.9rem; font-weight: 600; color: var(--white); }
-.att-roll { font-size: 0.75rem; color: var(--muted); margin-top: 1px; }
-.att-time {
-    margin-left: auto;
-    font-size: 0.8rem;
-    color: var(--muted2);
-    font-weight: 500;
-    display: flex;
-    align-items: center;
-    gap: 12px;
-}
-.att-status-pill {
-    font-size: 0.72rem;
-    font-weight: 700;
-    padding: 3px 10px;
-    border-radius: 20px;
-    background: rgba(34,197,94,0.12);
-    border: 1px solid rgba(34,197,94,0.25);
-    color: var(--green);
-    letter-spacing: 0.3px;
-}
-.att-status-pill.absent {
-    background: rgba(239,68,68,0.1);
-    border-color: rgba(239,68,68,0.25);
-    color: var(--red);
-}
-.att-confidence {
-    font-size: 0.72rem;
-    color: var(--muted);
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 2px 8px;
-}
-
-/* ─── Tabs ─── */
-.stTabs [data-baseweb="tab-list"] {
-    background: transparent !important;
-    gap: 2px;
-    border-bottom: 1px solid var(--border);
-    padding: 0 0 0 0;
-}
-.stTabs [data-baseweb="tab"] {
-    background: transparent !important;
-    color: var(--muted) !important;
-    font-weight: 500 !important;
-    font-size: 0.88rem !important;
-    padding: 10px 20px !important;
-    border: none !important;
-    border-bottom: 2px solid transparent !important;
-    border-radius: 0 !important;
-}
-.stTabs [aria-selected="true"] {
-    color: var(--blue) !important;
-    font-weight: 700 !important;
-    border-bottom: 2px solid var(--blue) !important;
-    background: transparent !important;
-}
-.stTabs [data-baseweb="tab-panel"] { padding: 0 !important; }
-
-/* ─── Progress bar ─── */
-.progress-wrap {
-    background: var(--border);
-    border-radius: 8px;
-    height: 7px;
-    overflow: hidden;
-    margin-top: 8px;
-}
-.progress-fill {
-    height: 100%;
-    border-radius: 8px;
-    transition: width 0.4s ease;
-}
-.progress-fill.blue   { background: linear-gradient(90deg, var(--blue), #60a5fa); }
-.progress-fill.green  { background: linear-gradient(90deg, var(--green), #4ade80); }
-.progress-fill.amber  { background: linear-gradient(90deg, var(--amber), #fbbf24); }
-.progress-fill.purple { background: linear-gradient(90deg, var(--purple), #a78bfa); }
-
-/* ─── Empty State ─── */
-.empty-wrap {
-    text-align: center;
-    padding: 52px 20px;
-    color: var(--muted);
-}
-.empty-icon { font-size: 3rem; margin-bottom: 12px; }
-.empty-title { font-size: 1rem; font-weight: 700; color: var(--muted2); margin-bottom: 6px; }
-.empty-desc { font-size: 0.82rem; }
-.empty-cmd {
-    display: inline-block;
-    background: var(--card2);
-    border: 1px solid var(--border);
-    color: #93c5fd;
-    padding: 4px 12px;
-    border-radius: 6px;
-    font-family: monospace;
-    font-size: 0.8rem;
-    margin-top: 8px;
-}
-
-/* ─── Download button ─── */
-.stDownloadButton > button {
-    background: linear-gradient(135deg, #1e3a5f, #162440) !important;
-    color: #60a5fa !important;
-    border: 1px solid rgba(59,130,246,0.3) !important;
-    border-radius: 9px !important;
-    font-weight: 600 !important;
-    font-size: 0.82rem !important;
-    padding: 7px 18px !important;
-    transition: all 0.2s !important;
-    font-family: 'Inter', sans-serif !important;
-}
-.stDownloadButton > button:hover {
-    background: var(--blue) !important;
-    color: white !important;
-    border-color: var(--blue) !important;
-    box-shadow: 0 4px 16px rgba(59,130,246,0.35) !important;
-}
-
-/* ─── Text input ─── */
-.stTextInput input {
-    background: var(--card2) !important;
-    border: 1px solid var(--border) !important;
-    color: var(--text) !important;
-    border-radius: 9px !important;
-    font-family: 'Inter', sans-serif !important;
-}
-.stTextInput input:focus {
-    border-color: var(--blue) !important;
-    box-shadow: 0 0 0 2px rgba(59,130,246,0.15) !important;
-}
-.stDateInput input {
-    background: var(--card2) !important;
-    border: 1px solid var(--border) !important;
-    color: var(--text) !important;
-    border-radius: 9px !important;
-}
-
-/* ─── Selectbox ─── */
-.stSelectbox select {
-    background: var(--card2) !important;
-    border: 1px solid var(--border) !important;
-    color: var(--text) !important;
-    border-radius: 9px !important;
-}
-
-/* ─── Dataframe ─── */
-.stDataFrame { border-radius: 10px !important; }
-[data-testid="stDataFrame"] > div {
-    border: 1px solid var(--border) !important;
-    border-radius: 10px !important;
-}
-
-/* ─── Sidebar radio override ─── */
-.stRadio > label { display: none !important; }
-.stRadio > div { flex-direction: column !important; gap: 4px !important; }
-.stRadio > div > label {
-    background: transparent !important;
-    border: none !important;
-    padding: 9px 14px !important;
-    border-radius: 10px !important;
-    font-size: 0.87rem !important;
-    font-weight: 500 !important;
-    color: var(--muted2) !important;
-    cursor: pointer !important;
-    transition: all 0.15s !important;
-}
-.stRadio > div > label:hover {
-    background: rgba(59,130,246,0.1) !important;
-    color: var(--white) !important;
-}
-.stRadio > div [aria-checked="true"] {
-    background: linear-gradient(90deg, rgba(59,130,246,0.18), rgba(139,92,246,0.08)) !important;
-    color: var(--white) !important;
-    font-weight: 600 !important;
-    border: 1px solid rgba(59,130,246,0.3) !important;
-}
-
-/* ─── Charts label override ─── */
-[data-testid="stVegaLiteChart"] {
-    border-radius: 12px;
-    overflow: hidden;
-}
-
-/* ─── Scrollbar ─── */
-::-webkit-scrollbar { width: 5px; height: 5px; }
-::-webkit-scrollbar-track { background: var(--navy); }
-::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
-::-webkit-scrollbar-thumb:hover { background: var(--muted); }
-</style>
-""", unsafe_allow_html=True)
-
-# ── DATA ───────────────────────────────────────────────────────────────────────
+# ── Load Shared Data ───────────────────────────────────────────────────────────
 today_str = date.today().strftime("%Y-%m-%d")
-today_display = date.today().strftime("%A, %B %d %Y")
+today_display = date.today().strftime("%a, %b %d, %Y")
 now_str = datetime.now().strftime("%I:%M %p")
 
 today_rows = get_attendance_for_date(today_str)
-all_rows   = get_all_attendance()
-students   = get_all_students()
+all_rows = get_all_attendance()
+students = get_all_students()
 
 total_students = len(students)
-present_today  = len(today_rows)
-absent_today   = total_students - present_today
-att_pct        = int((present_today / total_students * 100) if total_students > 0 else 0)
-total_records  = len(all_rows)
-unique_days    = len(set(r[2] for r in all_rows)) if all_rows else 0
+present_today = len(today_rows)
+absent_today = max(0, total_students - present_today)
+att_pct = int((present_today / total_students * 100) if total_students > 0 else 0)
+total_records = len(all_rows)
+unique_days = len({r[3] for r in all_rows}) if all_rows else 0
+present_label_ids = {r[0] for r in today_rows}
 
-# Build sets for quick lookup
-present_names  = set(r[1] for r in today_rows)
-present_rolls  = set(r[0] for r in today_rows)
+if "teacher_authenticated" not in st.session_state:
+    st.session_state["teacher_authenticated"] = False
 
-# ── SIDEBAR ────────────────────────────────────────────────────────────────────
+engine_title, engine_sub = _active_engine_status()
+
+# ── Sidebar ────────────────────────────────────────────────────────────────────
 with st.sidebar:
-    st.markdown("""
-    <div class="sidebar-brand">
-        <div class="sidebar-logo">
-            <div class="sidebar-logo-icon" style="font-size:22px;background:linear-gradient(135deg,#2563eb,#7c3aed);">🎓</div>
-            <div>
-                <div class="sidebar-logo-text">FaceAttend</div>
-                <div class="sidebar-logo-sub">AI Attendance System</div>
-            </div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
+    st.markdown(
+        '<div class="sidebar-brand">'
+        '<div class="sidebar-brand-title">🎓 FaceAttend</div>'
+        f'<div class="sidebar-brand-sub">{html.escape(INSTITUTE_NAME)}</div>'
+        "</div>"
+        '<div class="sidebar-nav-label">Select Portal</div>',
+        unsafe_allow_html=True,
+    )
 
-    st.markdown('<div class="sidebar-section-label">Navigation</div>', unsafe_allow_html=True)
+    portal = st.radio(
+        "Portal",
+        ["🎓 Student Portal", "👩‍🏫 Teacher Portal"],
+        label_visibility="collapsed",
+    )
 
-    page = st.radio("nav", [
-        "📊  Dashboard",
-        "📅  Today's Attendance",
-        "📋  History & Reports",
-        "👤  Students",
-    ], label_visibility="hidden")
+    st.markdown('<div class="sidebar-nav-label" style="margin-top:14px;">Navigation</div>', unsafe_allow_html=True)
 
-    st.markdown(f"""
-    <div class="sidebar-status">
-        <div><span class="status-dot"></span><span class="status-text">System Online</span></div>
-        <div class="status-sub">AI Recognition Active &nbsp;·&nbsp; {now_str}</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    st.markdown("<div style='height:16px'></div>", unsafe_allow_html=True)
-    st.markdown('<div class="sidebar-section-label">Quick Stats</div>', unsafe_allow_html=True)
-
-    st.markdown(f"""
-    <div style="padding:0 4px;">
-        <div style="font-size:0.78rem;color:#64748b;margin-bottom:4px;padding:6px 10px;">
-            Today's Attendance Rate
-        </div>
-        <div style="padding:0 10px 10px;">
-            <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
-                <span style="font-size:0.8rem;color:#94a3b8;font-weight:600;">{att_pct}% present</span>
-                <span style="font-size:0.78rem;color:#64748b;">{present_today}/{total_students}</span>
-            </div>
-            <div class="progress-wrap"><div class="progress-fill {'green' if att_pct >= 75 else 'amber' if att_pct >= 50 else 'blue'}" style="width:{att_pct}%"></div></div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    st.markdown("""
-    <div style="position:fixed;bottom:0;left:0;width:260px;padding:16px;border-top:1px solid #1f2d45;background:#0d1526;">
-        <div style="display:flex;align-items:center;gap:10px;">
-            <div style="width:32px;height:32px;background:linear-gradient(135deg,#3b82f6,#8b5cf6);border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:0.82rem;font-weight:700;color:white;">A</div>
-            <div>
-                <div style="font-size:0.82rem;font-weight:600;color:#f1f5f9;">Administrator</div>
-                <div style="font-size:0.7rem;color:#64748b;">Full Access</div>
-            </div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-# ── TOPBAR ─────────────────────────────────────────────────────────────────────
-page_labels = {
-    "📊  Dashboard":           ("🎓 FaceAttend — Overview",         "Home / Dashboard"),
-    "📅  Today's Attendance":  ("Today's Attendance",               "Home / Attendance / Today"),
-    "📋  History & Reports":   ("History & Reports",                "Home / Attendance / History"),
-    "👤  Students":            ("Student Directory",                "Home / Students"),
-}
-page_title, breadcrumb = page_labels.get(page, ("Dashboard", "Home"))
-
-st.markdown(f"""
-<div class="topbar">
-    <div class="topbar-left">
-        <div class="topbar-page-title">{page_title}</div>
-        <div class="topbar-breadcrumb">{breadcrumb}</div>
-    </div>
-    <div class="topbar-right">
-        <div class="topbar-time">🕐 {now_str} &nbsp;·&nbsp; {date.today().strftime('%b %d, %Y')}</div>
-        <div class="topbar-badge"><span style="width:7px;height:7px;background:#22c55e;border-radius:50%;display:inline-block;"></span> Live</div>
-    </div>
-</div>
-<div class="main-content">
-""", unsafe_allow_html=True)
-
-# ══════════════════════════════════════════════════════════════════════════════
-# PAGE: DASHBOARD
-# ══════════════════════════════════════════════════════════════════════════════
-if page == "📊  Dashboard":
-
-    # KPI Grid
-    st.markdown(f"""
-    <div class="kpi-grid">
-        <div class="kpi-card blue">
-            <div class="kpi-glow"></div>
-            <div class="kpi-top">
-                <div class="kpi-icon-wrap">👥</div>
-                <div class="kpi-trend neu">Total</div>
-            </div>
-            <div class="kpi-value">{total_students}</div>
-            <div class="kpi-label">Registered Students</div>
-            <div class="kpi-sublabel">Enrolled in system</div>
-        </div>
-        <div class="kpi-card green">
-            <div class="kpi-glow"></div>
-            <div class="kpi-top">
-                <div class="kpi-icon-wrap">✅</div>
-                <div class="kpi-trend up">Today</div>
-            </div>
-            <div class="kpi-value">{present_today}</div>
-            <div class="kpi-label">Present Today</div>
-            <div class="kpi-sublabel"><b>{att_pct}%</b> attendance rate</div>
-        </div>
-        <div class="kpi-card red">
-            <div class="kpi-glow"></div>
-            <div class="kpi-top">
-                <div class="kpi-icon-wrap">⛔</div>
-                <div class="kpi-trend {'down' if absent_today > 0 else 'up'}">{absent_today}</div>
-            </div>
-            <div class="kpi-value">{absent_today}</div>
-            <div class="kpi-label">Absent Today</div>
-            <div class="kpi-sublabel">Not yet checked in</div>
-        </div>
-        <div class="kpi-card purple">
-            <div class="kpi-glow"></div>
-            <div class="kpi-top">
-                <div class="kpi-icon-wrap">📋</div>
-                <div class="kpi-trend neu">All time</div>
-            </div>
-            <div class="kpi-value">{total_records}</div>
-            <div class="kpi-label">Total Records</div>
-            <div class="kpi-sublabel">Across <b>{unique_days}</b> session days</div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    # ── Full-width Present / Absent named board ──────────────────────────────
-    absent_students_list = [(lid, r, n, reg) for lid, r, n, reg in students if n not in present_names]
-
-    col_p, col_a = st.columns(2, gap="large")
-
-    with col_p:
-        st.markdown(f"""
-        <div class="section-card">
-            <div class="section-card-header">
-                <div class="section-card-title">
-                    <span class="dot" style="background:#22c55e;"></span>
-                    Present Today
-                </div>
-                <div class="section-badge" style="background:rgba(34,197,94,0.1);border-color:rgba(34,197,94,0.25);color:#22c55e;">
-                    {present_today} student{'s' if present_today != 1 else ''}
-                </div>
-            </div>
-        """, unsafe_allow_html=True)
-
-        if today_rows:
-            for roll, name, dt, tm, conf in today_rows:
-                initials = "".join([w[0].upper() for w in name.split()[:2]])
-                conf_str = f"{conf:.1f}" if conf else "—"
-                st.markdown(f"""
-                <div class="att-row" style="margin:0 16px 8px;">
-                    <div class="att-avatar" style="background:linear-gradient(135deg,#16a34a,#22c55e);">{initials}</div>
-                    <div style="flex:1;">
-                        <div class="att-name">{name}</div>
-                        <div class="att-roll">Roll: {roll} &nbsp;·&nbsp; Checked in {tm}</div>
-                    </div>
-                    <span class="att-status-pill">✓ Present</span>
-                </div>
-                """, unsafe_allow_html=True)
+    if portal == "🎓 Student Portal":
+        student_page = st.radio(
+            "Student Navigation",
+            ["Face Check-In", "My Attendance"],
+            label_visibility="collapsed",
+        )
+        teacher_page = None
+    else:
+        student_page = None
+        if st.session_state["teacher_authenticated"]:
+            teacher_page = st.radio(
+                "Teacher Navigation",
+                ["Overview", "Today's Attendance", "History & Reports", "Enroll & Manage"],
+                label_visibility="collapsed",
+            )
         else:
-            st.markdown("""
-            <div class="empty-wrap" style="padding:30px 16px;">
-                <div class="empty-icon" style="font-size:2rem;">📷</div>
-                <div class="empty-title">No check-ins yet</div>
-                <div class="empty-desc">Run <span class="empty-cmd">mark_attendance.py</span></div>
-            </div>
-            """, unsafe_allow_html=True)
-        st.markdown("<div style='height:12px'></div></div>", unsafe_allow_html=True)
+            teacher_page = "Locked"
 
-    with col_a:
-        st.markdown(f"""
-        <div class="section-card">
-            <div class="section-card-header">
-                <div class="section-card-title">
-                    <span class="dot" style="background:#ef4444;animation:none;"></span>
-                    Absent Today
-                </div>
-                <div class="section-badge" style="background:rgba(239,68,68,0.1);border-color:rgba(239,68,68,0.25);color:#ef4444;">
-                    {absent_today} student{'s' if absent_today != 1 else ''}
-                </div>
-            </div>
-        """, unsafe_allow_html=True)
+    st.markdown(
+        '<div class="sidebar-engine-box">'
+        f'<div class="sidebar-engine-title">● {html.escape(engine_title)}</div>'
+        f'<div class="sidebar-engine-sub">{html.escape(engine_sub)}</div>'
+        "</div>"
+        '<div style="margin-top:16px;padding:0 2px;">'
+        '<div style="display:flex;justify-content:space-between;font-size:0.76rem;">'
+        f'<span>Today\'s Rate</span><strong>{att_pct}% ({present_today}/{total_students})</strong>'
+        "</div>"
+        f'<div class="progress-track"><div class="progress-fill" style="width:{att_pct}%;"></div></div>'
+        "</div>",
+        unsafe_allow_html=True,
+    )
 
-        if absent_students_list:
-            for lid, roll, name, reg in absent_students_list:
-                initials = "".join([w[0].upper() for w in name.split()[:2]])
-                st.markdown(f"""
-                <div class="att-row" style="margin:0 16px 8px;">
-                    <div class="att-avatar" style="background:linear-gradient(135deg,#b91c1c,#ef4444);">{initials}</div>
-                    <div style="flex:1;">
-                        <div class="att-name">{name}</div>
-                        <div class="att-roll">Roll: {roll} &nbsp;·&nbsp; Enrolled {reg[:10]}</div>
-                    </div>
-                    <span class="att-status-pill absent">✗ Absent</span>
-                </div>
-                """, unsafe_allow_html=True)
-        elif total_students == 0:
-            st.markdown("""
-            <div class="empty-wrap" style="padding:30px 16px;">
-                <div class="empty-icon" style="font-size:2rem;">👤</div>
-                <div class="empty-title">No students enrolled</div>
-            </div>
-            """, unsafe_allow_html=True)
-        else:
-            st.markdown("""
-            <div class="empty-wrap" style="padding:30px 16px;">
-                <div class="empty-icon" style="font-size:2rem;">🎉</div>
-                <div class="empty-title">100% Attendance!</div>
-                <div class="empty-desc">All students are present today.</div>
-            </div>
-            """, unsafe_allow_html=True)
-        st.markdown("<div style='height:12px'></div></div>", unsafe_allow_html=True)
+    if portal == "👩‍🏫 Teacher Portal" and st.session_state["teacher_authenticated"]:
+        st.markdown("<div style='height:14px'></div>", unsafe_allow_html=True)
+        if st.button("Lock Teacher Portal", width="stretch"):
+            st.session_state["teacher_authenticated"] = False
+            st.rerun()
 
-    # ── Rate card + Pipeline row ───────────────────────────────────────────────
-    col_rate, col_pipe = st.columns([1, 1], gap="large")
-
-    with col_rate:
-        prog_color = 'green' if att_pct >= 75 else 'amber' if att_pct >= 50 else 'blue'
-        rate_color = '#22c55e' if att_pct >= 75 else '#f59e0b' if att_pct >= 50 else '#ef4444'
-        st.markdown(f"""
-        <div class="section-card">
-            <div class="section-card-header">
-                <div class="section-card-title"><span class="dot" style="background:#22c55e"></span> Today's Rate</div>
-                <div class="section-badge">{today_display[:10]}</div>
-            </div>
-            <div style="text-align:center;padding:20px 24px 24px;">
-                <div style="font-size:3rem;font-weight:900;color:{rate_color};letter-spacing:-2px;line-height:1;">{att_pct}%</div>
-                <div style="color:#64748b;font-size:0.82rem;margin:6px 0 16px;">Attendance Rate</div>
-                <div class="progress-wrap" style="height:8px;">
-                    <div class="progress-fill {prog_color}" style="width:{att_pct}%"></div>
-                </div>
-                <div style="display:flex;justify-content:space-around;margin-top:18px;">
-                    <div style="text-align:center;">
-                        <div style="font-size:1.4rem;font-weight:800;color:#22c55e;">{present_today}</div>
-                        <div style="font-size:0.7rem;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;">Present</div>
-                    </div>
-                    <div style="width:1px;background:#1f2d45;"></div>
-                    <div style="text-align:center;">
-                        <div style="font-size:1.4rem;font-weight:800;color:#ef4444;">{absent_today}</div>
-                        <div style="font-size:0.7rem;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;">Absent</div>
-                    </div>
-                    <div style="width:1px;background:#1f2d45;"></div>
-                    <div style="text-align:center;">
-                        <div style="font-size:1.4rem;font-weight:800;color:#3b82f6;">{total_students}</div>
-                        <div style="font-size:0.7rem;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;">Total</div>
-                    </div>
-                </div>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
-
-    with col_pipe:
-        st.markdown("""
-        <div class="section-card">
-            <div class="section-card-header">
-                <div class="section-card-title">⚙️ AI Pipeline</div>
-            </div>
-            <div style="padding:16px 20px;">
-        """, unsafe_allow_html=True)
-
-        pipeline = [
-            ("📷", "Webcam Capture",   "Live video input",         "#3b82f6"),
-            ("🔍", "Haar Cascade",     "Face detection & bbox",    "#8b5cf6"),
-            ("🧠", "LBPH Recognizer",  "Feature match & classify", "#06b6d4"),
-            ("🗄️", "SQLite Database",  "Deduplicated log storage", "#22c55e"),
-        ]
-        for icon, title, desc, color in pipeline:
-            r, g, b = int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
-            st.markdown(f"""
-            <div style="display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #1f2d45;">
-                <div style="width:32px;height:32px;background:rgba({r},{g},{b},0.12);border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:0.95rem;flex-shrink:0;">{icon}</div>
-                <div>
-                    <div style="font-size:0.83rem;font-weight:600;color:#f1f5f9;">{title}</div>
-                    <div style="font-size:0.72rem;color:#64748b;">{desc}</div>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-        st.markdown("</div></div>", unsafe_allow_html=True)
 
 # ══════════════════════════════════════════════════════════════════════════════
-# PAGE: TODAY'S ATTENDANCE
+# PORTAL 1: STUDENT PORTAL
 # ══════════════════════════════════════════════════════════════════════════════
-elif page == "📅  Today's Attendance":
+if portal == "🎓 Student Portal":
 
-    # KPI row
-    st.markdown(f"""
-    <div class="kpi-grid" style="grid-template-columns:repeat(3,1fr);">
-        <div class="kpi-card green">
-            <div class="kpi-glow"></div>
-            <div class="kpi-top"><div class="kpi-icon-wrap">✅</div><div class="kpi-trend up">+{present_today}</div></div>
-            <div class="kpi-value">{present_today}</div>
-            <div class="kpi-label">Present Today</div>
-        </div>
-        <div class="kpi-card red">
-            <div class="kpi-glow"></div>
-            <div class="kpi-top"><div class="kpi-icon-wrap">⛔</div><div class="kpi-trend down">{absent_today}</div></div>
-            <div class="kpi-value">{absent_today}</div>
-            <div class="kpi-label">Absent</div>
-        </div>
-        <div class="kpi-card blue">
-            <div class="kpi-glow"></div>
-            <div class="kpi-top"><div class="kpi-icon-wrap">📊</div><div class="kpi-trend {'up' if att_pct>=75 else 'neu'}">{att_pct}%</div></div>
-            <div class="kpi-value">{att_pct}%</div>
-            <div class="kpi-label">Attendance Rate</div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    tab_p, tab_a = st.tabs(["✅  Present", "⛔  Absent"])
-
-    with tab_p:
-        st.markdown('<div style="height:12px"></div>', unsafe_allow_html=True)
-        if today_rows:
-            for roll, name, dt, tm, conf in today_rows:
-                initials = "".join([w[0].upper() for w in name.split()[:2]])
-                conf_str = f"{conf:.1f}" if conf else "—"
-                st.markdown(f"""
-                <div class="att-row">
-                    <div class="att-avatar">{initials}</div>
-                    <div>
-                        <div class="att-name">{name}</div>
-                        <div class="att-roll">Roll No: {roll}</div>
-                    </div>
-                    <div class="att-time">
-                        <span class="att-confidence">Confidence: {conf_str}</span>
-                        <span style="color:#64748b;">{tm}</span>
-                        <span class="att-status-pill">Present ✓</span>
-                    </div>
-                </div>
-                """, unsafe_allow_html=True)
-
-            st.markdown("<div style='height:16px'></div>", unsafe_allow_html=True)
-            df = pd.DataFrame(today_rows, columns=["Roll No", "Name", "Date", "Time", "Confidence"])
-            csv_path = os.path.join(EXPORTS_DIR, f"attendance_{today_str}.csv")
-            df.to_csv(csv_path, index=False)
-            with open(csv_path, "rb") as f:
-                st.download_button("⬇  Export Today's Attendance (CSV)", f,
-                                   file_name=f"attendance_{today_str}.csv", mime="text/csv")
-        else:
-            st.markdown("""
-            <div class="empty-wrap">
-                <div class="empty-icon">📷</div>
-                <div class="empty-title">No one marked present yet</div>
-                <div class="empty-desc">Run the attendance script to start recognizing faces</div>
-                <div class="empty-cmd">python mark_attendance.py</div>
-            </div>
-            """, unsafe_allow_html=True)
-
-    with tab_a:
-        st.markdown('<div style="height:12px"></div>', unsafe_allow_html=True)
-        absent_students = [(lid, r, n, reg) for lid, r, n, reg in students if n not in present_names]
-        if absent_students:
-            for lid, roll, name, reg in absent_students:
-                initials = "".join([w[0].upper() for w in name.split()[:2]])
-                st.markdown(f"""
-                <div class="att-row">
-                    <div class="att-avatar" style="background:linear-gradient(135deg,#ef4444,#f97316);">{initials}</div>
-                    <div>
-                        <div class="att-name">{name}</div>
-                        <div class="att-roll">Roll No: {roll}</div>
-                    </div>
-                    <div class="att-time">
-                        <span style="color:#64748b;font-size:0.75rem;">Registered: {reg[:10]}</span>
-                        <span class="att-status-pill absent">Absent</span>
-                    </div>
-                </div>
-                """, unsafe_allow_html=True)
-        else:
-            if total_students == 0:
-                st.markdown('<div class="empty-wrap"><div class="empty-icon">👤</div><div class="empty-title">No students registered</div></div>', unsafe_allow_html=True)
-            else:
-                st.markdown('<div class="empty-wrap"><div class="empty-icon">🎉</div><div class="empty-title">100% Attendance!</div><div class="empty-desc">All students are present today.</div></div>', unsafe_allow_html=True)
-
-# ══════════════════════════════════════════════════════════════════════════════
-# PAGE: HISTORY & REPORTS
-# ══════════════════════════════════════════════════════════════════════════════
-elif page == "📋  History & Reports":
-
-    st.markdown(f"""
-    <div class="kpi-grid" style="grid-template-columns:repeat(3,1fr);">
-        <div class="kpi-card blue">
-            <div class="kpi-top"><div class="kpi-icon-wrap">📋</div><div class="kpi-trend neu">All</div></div>
-            <div class="kpi-value">{total_records}</div>
-            <div class="kpi-label">Total Records</div>
-        </div>
-        <div class="kpi-card purple">
-            <div class="kpi-top"><div class="kpi-icon-wrap">📆</div><div class="kpi-trend neu">&nbsp;</div></div>
-            <div class="kpi-value">{unique_days}</div>
-            <div class="kpi-label">Session Days</div>
-        </div>
-        <div class="kpi-card green">
-            <div class="kpi-top"><div class="kpi-icon-wrap">👥</div><div class="kpi-trend neu">&nbsp;</div></div>
-            <div class="kpi-value">{total_students}</div>
-            <div class="kpi-label">Students Enrolled</div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    # Filters row
-    st.markdown("""
-    <div class="section-card">
-        <div class="section-card-header">
-            <div class="section-card-title">🔎 Search & Filter</div>
-        </div>
-        <div style="padding:16px 20px 0;">
-    """, unsafe_allow_html=True)
-    col1, col2, col3 = st.columns([2, 1, 1])
-    with col1:
-        search = st.text_input("Search", placeholder="Search by name or roll number…", label_visibility="collapsed")
-    with col2:
-        date_from = st.date_input("From", value=None, label_visibility="collapsed")
-    with col3:
-        date_to   = st.date_input("To", value=None, label_visibility="collapsed")
-    st.markdown("</div></div>", unsafe_allow_html=True)
-
-    if all_rows:
-        df_all = pd.DataFrame(all_rows, columns=["Roll No", "Name", "Date", "Time", "Confidence"])
-        df_all["Confidence"] = df_all["Confidence"].apply(lambda x: f"{x:.1f}" if x else "—")
-        filtered = df_all.copy()
-
-        if search:
-            filtered = filtered[
-                filtered["Name"].str.contains(search, case=False) |
-                filtered["Roll No"].str.contains(search, case=False)
-            ]
-        if date_from:
-            filtered = filtered[filtered["Date"] >= str(date_from)]
-        if date_to:
-            filtered = filtered[filtered["Date"] <= str(date_to)]
-
-        st.markdown("""
-        <div class="section-card">
-            <div class="section-card-header">
-                <div class="section-card-title"><span class="dot" style="background:#8b5cf6"></span> Records</div>
-        """, unsafe_allow_html=True)
-        st.markdown(f'<div class="section-badge" style="float:right">{len(filtered)} results</div>', unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
-
-        filtered["Status"] = "Present"
-        st.dataframe(
-            filtered[["Roll No", "Name", "Date", "Time", "Confidence", "Status"]],
-            width="stretch",
-            height=min(500, 60 + len(filtered) * 40),
-            hide_index=True,
+    # ── Student Page 1: Face Check-In Kiosk ───────────────────────────────────
+    if student_page == "Face Check-In":
+        render_header(
+            "Student Face Check-In",
+            f"{INSTITUTE_NAME} · Look at the camera to verify your Face ID and mark attendance",
+            f"{today_display} · {now_str}",
         )
 
-        col_dl1, col_dl2, _ = st.columns([1, 1, 4])
-        with col_dl1:
-            csv_path = os.path.join(EXPORTS_DIR, "attendance_full_history.csv")
-            df_all.to_csv(csv_path, index=False)
-            with open(csv_path, "rb") as f:
-                st.download_button("⬇  Export All CSV", f, file_name="attendance_full_history.csv", mime="text/csv")
-        with col_dl2:
-            if len(filtered) < len(df_all):
-                csv_bytes = filtered.to_csv(index=False).encode()
-                st.download_button("⬇  Export Filtered", csv_bytes, file_name="attendance_filtered.csv", mime="text/csv")
+        col_cam, col_res = st.columns([3, 2], gap="large")
+        captured_img = None
 
-        st.markdown("</div>", unsafe_allow_html=True)
-    else:
-        st.markdown("""
-        <div class="empty-wrap">
-            <div class="empty-icon">📋</div>
-            <div class="empty-title">No Records Yet</div>
-            <div class="empty-desc">History will appear after attendance is logged</div>
-        </div>
-        """, unsafe_allow_html=True)
+        with col_cam:
+            with st.container(border=True):
+                render_panel_header_inline("Camera Verification", engine_title)
+                cam_photo = st.camera_input(
+                    "Position your face clearly in the frame and click Take Photo",
+                    key="student_checkin_cam",
+                )
+                with st.expander("Or upload a face photo (testing / no webcam)"):
+                    uploaded_photo = st.file_uploader(
+                        "Upload JPG/PNG photo",
+                        type=["jpg", "jpeg", "png"],
+                        key="student_checkin_upload",
+                    )
+
+                if cam_photo is not None:
+                    captured_img = _decode_uploaded_image(cam_photo)
+                elif uploaded_photo is not None:
+                    captured_img = _decode_uploaded_image(uploaded_photo)
+
+        with col_res:
+            with st.container(border=True):
+                render_panel_header_inline("Check-In Status", today_display)
+
+                if captured_img is None:
+                    st.markdown(
+                        '<div class="empty-box">'
+                        "<strong>Ready for Face Verification</strong>"
+                        "Capture your photo on the left to automatically log today's attendance."
+                        "</div>",
+                        unsafe_allow_html=True,
+                    )
+                    st.info("Tip: Remove face coverings, face good lighting, and ensure you are enrolled.")
+                else:
+                    result = recognize_face_in_frame(captured_img)
+                    if result["annotated_bgr"] is not None:
+                        st.image(
+                            cv2.cvtColor(result["annotated_bgr"], cv2.COLOR_BGR2RGB),
+                            caption="Verification Result",
+                            width="stretch",
+                        )
+
+                    status = result["status"]
+                    if status == "matched":
+                        lid = result["label_id"]
+                        name = result["name"]
+                        score = result["score"]
+                        eng = result["engine"]
+                        student_row = get_student_by_roll(
+                            next((r[1] for r in students if r[0] == lid), "")
+                        )
+                        roll_no = student_row[1] if student_row else str(lid)
+
+                        was_new = mark_attendance(lid, score, engine=eng)
+                        if was_new:
+                            st.success(
+                                f"Welcome, **{name}** (Roll: {roll_no})! Attendance marked for {today_str}."
+                            )
+                        else:
+                            st.info(
+                                f"Welcome back, **{name}** (Roll: {roll_no}). You are already marked present today."
+                            )
+
+                        row_html = build_student_row_html(
+                            name=name,
+                            meta=f"Roll No: {roll_no} · Verified at {datetime.now().strftime('%I:%M %p')}",
+                            status_label="Present",
+                            status_tone="present",
+                            extra_pills=[format_confidence(score, eng)],
+                        )
+                        st.markdown(row_html, unsafe_allow_html=True)
+
+                    elif status == "unknown":
+                        st.error(
+                            "Face not recognized. Please retry in better lighting or ask your teacher to enroll you."
+                        )
+                    elif status == "no_face":
+                        st.warning(
+                            "No face detected in the photo. Please look directly at the camera and try again."
+                        )
+                    else:
+                        st.warning(
+                            "No trained recognition model is available yet. Ask a teacher to enroll and train the model."
+                        )
+
+    # ── Student Page 2: My Attendance Lookup ──────────────────────────────────
+    elif student_page == "My Attendance":
+        render_header(
+            "My Attendance Record",
+            f"{INSTITUTE_NAME} · Check your personal attendance history",
+            f"{today_display} · {now_str}",
+        )
+
+        roll_query = st.text_input(
+            "Enter your Roll Number",
+            placeholder="e.g. 1 or CS101",
+            key="student_lookup_roll",
+        ).strip()
+
+        if not roll_query:
+            st.info("Enter your Roll Number above to view your personal attendance rate and check-in history.")
+        else:
+            student = get_student_by_roll(roll_query)
+            if student is None:
+                st.warning(f"No enrolled student found with Roll Number `{roll_query}`.")
+            else:
+                lid, roll_no, name = student
+                history = get_attendance_for_student(lid)
+                attended_days = len(history)
+                personal_pct = int((attended_days / unique_days * 100) if unique_days > 0 else 0)
+                is_present_now = already_marked_today(lid)
+
+                render_kpi_grid(
+                    [
+                        {"label": "Student Name", "value": name, "note": f"Roll No: {roll_no}", "tone": "navy"},
+                        {
+                            "label": "Today's Status",
+                            "value": "Present" if is_present_now else "Pending",
+                            "note": today_display,
+                            "tone": "green" if is_present_now else "amber",
+                        },
+                        {
+                            "label": "Sessions Attended",
+                            "value": attended_days,
+                            "note": f"Out of {unique_days} session day(s)",
+                            "tone": "navy",
+                        },
+                        {
+                            "label": "Attendance Rate",
+                            "value": f"{personal_pct}%",
+                            "note": "Overall participation",
+                            "tone": "green" if personal_pct >= 75 else "amber",
+                        },
+                    ],
+                    cols=4,
+                )
+
+                if history:
+                    df_hist = pd.DataFrame(
+                        [
+                            (dt, tm, format_confidence(conf, eng), eng.upper(), "Present")
+                            for dt, tm, conf, eng in history
+                        ],
+                        columns=["Date", "Time", "Match Score", "Engine", "Status"],
+                    )
+                    st.dataframe(df_hist, width="stretch", hide_index=True)
+                else:
+                    st.info("No attendance check-ins recorded for your Roll Number yet.")
+
 
 # ══════════════════════════════════════════════════════════════════════════════
-# PAGE: STUDENTS
+# PORTAL 2: TEACHER PORTAL
 # ══════════════════════════════════════════════════════════════════════════════
-elif page == "👤  Students":
-
-    st.markdown(f"""
-    <div class="kpi-grid" style="grid-template-columns:repeat(3,1fr);">
-        <div class="kpi-card blue">
-            <div class="kpi-top"><div class="kpi-icon-wrap">👥</div><div class="kpi-trend neu">Total</div></div>
-            <div class="kpi-value">{total_students}</div>
-            <div class="kpi-label">Enrolled Students</div>
-        </div>
-        <div class="kpi-card green">
-            <div class="kpi-top"><div class="kpi-icon-wrap">✅</div><div class="kpi-trend up">Today</div></div>
-            <div class="kpi-value">{present_today}</div>
-            <div class="kpi-label">Present Today</div>
-        </div>
-        <div class="kpi-card red">
-            <div class="kpi-top"><div class="kpi-icon-wrap">⛔</div><div class="kpi-trend down">&nbsp;</div></div>
-            <div class="kpi-value">{absent_today}</div>
-            <div class="kpi-label">Absent Today</div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    if students:
-        st.markdown("""
-        <div class="section-card">
-            <div class="section-card-header">
-                <div class="section-card-title"><span class="dot" style="background:#22c55e"></span> Student Directory</div>
-            </div>
-            <div style="padding:16px 20px 8px;">
-        """, unsafe_allow_html=True)
-
-        for label_id, roll_no, name, registered_on in students:
-            initials = "".join([w[0].upper() for w in name.split()[:2]])
-            is_present = name in present_names
-            status_html = '<span class="att-status-pill">Present ✓</span>' if is_present else '<span class="att-status-pill absent">Absent</span>'
-            avatar_color = "linear-gradient(135deg,#3b82f6,#8b5cf6)" if is_present else "linear-gradient(135deg,#ef4444,#f97316)"
-
-            # Total attendance count for student
-            student_records = sum(1 for r in all_rows if r[0] == roll_no)
-
-            st.markdown(f"""
-            <div class="att-row" style="margin-bottom:8px;">
-                <div class="att-avatar" style="background:{avatar_color};">{initials}</div>
-                <div style="flex:1;">
-                    <div class="att-name">{name}</div>
-                    <div class="att-roll">Roll No: {roll_no} &nbsp;·&nbsp; ID #{label_id} &nbsp;·&nbsp; Enrolled {registered_on[:10]}</div>
-                </div>
-                <div class="att-time">
-                    <div style="text-align:center;">
-                        <div style="font-size:1.1rem;font-weight:800;color:#f1f5f9;">{student_records}</div>
-                        <div style="font-size:0.68rem;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;">Sessions</div>
-                    </div>
-                    {status_html}
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-
-        st.markdown("</div></div>", unsafe_allow_html=True)
-
-        st.markdown("<div style='height:16px'></div>", unsafe_allow_html=True)
-        df_s = pd.DataFrame(students, columns=["Label ID", "Roll No", "Name", "Registered On"])
-        csv_bytes = df_s.to_csv(index=False).encode()
-        st.download_button("⬇  Export Student List (CSV)", csv_bytes, file_name="students.csv", mime="text/csv")
+else:
+    if not st.session_state["teacher_authenticated"]:
+        render_header(
+            "Teacher Portal Sign-In",
+            f"{INSTITUTE_NAME} · Restricted to faculty & administrators",
+            "Protected Access",
+        )
+        with st.container(border=True):
+            st.subheader("Enter Faculty Passcode")
+            pin_input = st.text_input("Passcode", type="password", placeholder="Enter teacher PIN")
+            if st.button("Unlock Teacher Portal", type="primary"):
+                if pin_input == TEACHER_PIN:
+                    st.session_state["teacher_authenticated"] = True
+                    st.rerun()
+                else:
+                    st.error("Incorrect passcode. Please try again.")
+            st.caption("Demo passcode: `1234` (override via `FACEATTEND_TEACHER_PIN` environment variable).")
     else:
-        st.markdown("""
-        <div class="empty-wrap">
-            <div class="empty-icon">👤</div>
-            <div class="empty-title">No Students Registered</div>
-            <div class="empty-desc">Enroll a student to get started</div>
-            <div class="empty-cmd">python register_student.py</div>
-        </div>
-        """, unsafe_allow_html=True)
+        header_meta = {
+            "Overview": ("Campus Attendance Overview", f"{INSTITUTE_NAME} · Faculty Dashboard"),
+            "Today's Attendance": ("Daily Attendance Roll", f"Session Date: {today_display}"),
+            "History & Reports": ("Attendance History & Exports", "Search, filter, and download official logs"),
+            "Enroll & Manage": ("Enroll Students & Manage Model", "Register faces in browser or manage roster"),
+        }
+        h_title, h_sub = header_meta[teacher_page]
+        render_header(h_title, h_sub, f"{today_display} · {now_str}")
 
-# ── Close main-content div ─────────────────────────────────────────────────
-st.markdown("</div>", unsafe_allow_html=True)
+        # ── Teacher Page 1: Overview ──────────────────────────────────────────
+        if teacher_page == "Overview":
+            render_kpi_grid(
+                [
+                    {"label": "Enrolled Students", "value": total_students, "note": "Registered in portal", "tone": "navy"},
+                    {"label": "Present Today", "value": present_today, "note": f"{att_pct}% attendance rate", "tone": "green"},
+                    {"label": "Absent Today", "value": absent_today, "note": "Not yet checked in", "tone": "red"},
+                    {"label": "Total Check-ins", "value": total_records, "note": f"Across {unique_days} session day(s)", "tone": "amber"},
+                ],
+                cols=4,
+            )
+
+            col_p, col_a = st.columns(2, gap="large")
+            with col_p:
+                present_html = "".join(
+                    build_student_row_html(
+                        name=name,
+                        meta=f"Roll: {roll} · Checked in {tm}",
+                        status_label="Present",
+                        status_tone="present",
+                        extra_pills=[format_confidence(conf, eng)],
+                    )
+                    for _, roll, name, _, tm, conf, eng in today_rows
+                )
+                render_panel(
+                    title="Present Today",
+                    badge_text=f"{present_today} student{'s' if present_today != 1 else ''}",
+                    badge_tone="green",
+                    body_html=present_html,
+                    empty_title="No check-ins recorded today",
+                    empty_desc="Students can check in via Student Portal or python mark_attendance.py.",
+                )
+
+            with col_a:
+                absent_students = [s for s in students if s[0] not in present_label_ids]
+                absent_html = "".join(
+                    build_student_row_html(
+                        name=name,
+                        meta=f"Roll: {roll} · Enrolled {reg[:10]}",
+                        status_label="Absent",
+                        status_tone="absent",
+                    )
+                    for _, roll, name, reg in absent_students
+                )
+                render_panel(
+                    title="Absent Today",
+                    badge_text=f"{absent_today} student{'s' if absent_today != 1 else ''}",
+                    badge_tone="red",
+                    body_html=absent_html,
+                    empty_title="No students enrolled" if total_students == 0 else "100% Attendance",
+                    empty_desc=(
+                        "Enroll students in Enroll & Manage or python register_student.py."
+                        if total_students == 0
+                        else "All enrolled students are present today."
+                    ),
+                )
+
+            col_trend, col_pipe = st.columns([3, 2], gap="large")
+            with col_trend:
+                with st.container(border=True):
+                    render_panel_header_inline("Recent Session Attendance Trend", "Last 14 sessions")
+                    trend_rows = get_daily_attendance_counts(limit_days=14)
+                    if trend_rows:
+                        trend_df = pd.DataFrame(trend_rows, columns=["Date", "Present"])
+                        max_present = max(int(trend_df["Present"].max()), 1)
+                        step = max(1, (max_present + 4) // 5)
+                        y_ticks = list(range(0, max_present + step, step))
+                        chart = (
+                            alt.Chart(trend_df)
+                            .mark_bar(color="#1d4ed8", cornerRadiusTopLeft=6, cornerRadiusTopRight=6, size=36)
+                            .encode(
+                                x=alt.X("Date:N", title="Session Date", axis=alt.Axis(labelAngle=0)),
+                                y=alt.Y(
+                                    "Present:Q",
+                                    title="Students Present",
+                                    axis=alt.Axis(values=y_ticks, format="d"),
+                                    scale=alt.Scale(domain=[0, y_ticks[-1]]),
+                                ),
+                                tooltip=["Date", "Present"],
+                            )
+                            .properties(height=220)
+                        )
+                        st.altair_chart(chart, width="stretch")
+                    else:
+                        st.markdown(
+                            '<div class="empty-box"><strong>No session history yet</strong>'
+                            "Trend chart appears after check-ins are logged.</div>",
+                            unsafe_allow_html=True,
+                        )
+
+            with col_pipe:
+                pipeline_html = (
+                    '<div class="att-row"><div><div class="att-name">1. Face Detection</div>'
+                    '<div class="att-meta">YuNet CNN (5-point landmark alignment)</div></div></div>'
+                    '<div class="att-row"><div><div class="att-name">2. Feature Embedding</div>'
+                    '<div class="att-meta">SFace 128-D cosine matching (LBPH fallback)</div></div></div>'
+                    '<div class="att-row"><div><div class="att-name">3. Dual Access Mode</div>'
+                    '<div class="att-meta">Browser Student Kiosk + CLI webcam support</div></div></div>'
+                )
+                render_panel(
+                    title="Recognition Pipeline",
+                    badge_text=engine_title,
+                    body_html=pipeline_html,
+                )
+
+        # ── Teacher Page 2: Today's Attendance ────────────────────────────────
+        elif teacher_page == "Today's Attendance":
+            render_kpi_grid(
+                [
+                    {"label": "Present Today", "value": present_today, "note": "Verified check-ins", "tone": "green"},
+                    {"label": "Absent Today", "value": absent_today, "note": "Pending check-in", "tone": "red"},
+                    {"label": "Attendance Rate", "value": f"{att_pct}%", "note": f"{present_today} of {total_students} students", "tone": "navy"},
+                ],
+                cols=3,
+            )
+
+            tab_p, tab_a = st.tabs(["Present Students", "Absent Students"])
+
+            with tab_p:
+                if today_rows:
+                    rows_html = "".join(
+                        build_student_row_html(
+                            name=name,
+                            meta=f"Roll No: {roll}",
+                            status_label="Present",
+                            status_tone="present",
+                            extra_pills=[format_confidence(conf, eng), tm],
+                        )
+                        for _, roll, name, _, tm, conf, eng in today_rows
+                    )
+                    render_panel("Verified Check-ins", f"{present_today} present", "green", rows_html)
+
+                    df_today = pd.DataFrame(
+                        [
+                            (roll, name, dt, tm, format_confidence(conf, eng), eng.upper())
+                            for _, roll, name, dt, tm, conf, eng in today_rows
+                        ],
+                        columns=["Roll No", "Name", "Date", "Time", "Match Score", "Engine"],
+                    )
+                    csv_bytes = df_today.to_csv(index=False).encode("utf-8")
+                    col_b1, col_b2, _ = st.columns([1.2, 1.3, 4])
+                    with col_b1:
+                        st.download_button(
+                            "Download Today's CSV",
+                            csv_bytes,
+                            file_name=f"attendance_{today_str}.csv",
+                            mime="text/csv",
+                        )
+                    with col_b2:
+                        if st.button("Save Snapshot to exports/"):
+                            saved = _save_export_csv(df_today, f"attendance_{today_str}.csv")
+                            st.success(f"Saved to {os.path.basename(saved)}")
+                else:
+                    st.info("No students marked present today.")
+
+            with tab_a:
+                absent_students = [s for s in students if s[0] not in present_label_ids]
+                if absent_students:
+                    rows_html = "".join(
+                        build_student_row_html(
+                            name=name,
+                            meta=f"Roll No: {roll} · Registered {reg[:10]}",
+                            status_label="Absent",
+                            status_tone="absent",
+                        )
+                        for _, roll, name, reg in absent_students
+                    )
+                    render_panel("Not Yet Checked In", f"{absent_today} absent", "red", rows_html)
+                elif total_students == 0:
+                    st.info("No students enrolled yet.")
+                else:
+                    st.success("All enrolled students are present today.")
+
+        # ── Teacher Page 3: History & Reports ─────────────────────────────────
+        elif teacher_page == "History & Reports":
+            render_kpi_grid(
+                [
+                    {"label": "Total Records", "value": total_records, "note": "Logged check-ins", "tone": "navy"},
+                    {"label": "Session Days", "value": unique_days, "note": "Distinct dates", "tone": "amber"},
+                    {"label": "Enrolled Students", "value": total_students, "note": "Active roster", "tone": "green"},
+                ],
+                cols=3,
+            )
+
+            col1, col2, col3 = st.columns([2, 1, 1])
+            with col1:
+                search = st.text_input("Search by name or roll number", placeholder="e.g. Selva or 1")
+            with col2:
+                date_from = st.date_input("From date", value=None)
+            with col3:
+                date_to = st.date_input("To date", value=None)
+
+            if all_rows:
+                df_all = pd.DataFrame(
+                    [
+                        (roll, name, dt, tm, format_confidence(conf, eng), eng.upper(), "Present")
+                        for _, roll, name, dt, tm, conf, eng in all_rows
+                    ],
+                    columns=["Roll No", "Name", "Date", "Time", "Match Score", "Engine", "Status"],
+                )
+                filtered = df_all.copy()
+
+                if search:
+                    filtered = filtered[
+                        filtered["Name"].str.contains(search, case=False, na=False)
+                        | filtered["Roll No"].str.contains(search, case=False, na=False)
+                    ]
+                if date_from:
+                    filtered = filtered[filtered["Date"] >= str(date_from)]
+                if date_to:
+                    filtered = filtered[filtered["Date"] <= str(date_to)]
+
+                st.caption(f"Showing {len(filtered)} of {len(df_all)} record(s)")
+                st.dataframe(filtered, width="stretch", hide_index=True)
+
+                col_d1, col_d2, _ = st.columns([1.3, 1.3, 4])
+                with col_d1:
+                    st.download_button(
+                        "Download Full History CSV",
+                        df_all.to_csv(index=False).encode("utf-8"),
+                        file_name="attendance_full_history.csv",
+                        mime="text/csv",
+                    )
+                with col_d2:
+                    if len(filtered) < len(df_all):
+                        st.download_button(
+                            "Download Filtered CSV",
+                            filtered.to_csv(index=False).encode("utf-8"),
+                            file_name="attendance_filtered.csv",
+                            mime="text/csv",
+                        )
+            else:
+                st.info("No attendance records yet.")
+
+        # ── Teacher Page 4: Enroll & Manage ───────────────────────────────────
+        elif teacher_page == "Enroll & Manage":
+            render_kpi_grid(
+                [
+                    {"label": "Enrolled Students", "value": total_students, "note": "Active roster", "tone": "navy"},
+                    {"label": "Present Today", "value": present_today, "note": "Checked in today", "tone": "green"},
+                    {"label": "Recognition Engine", "value": "SFace" if "SFace" in engine_title else "LBPH", "note": engine_sub, "tone": "amber"},
+                ],
+                cols=3,
+            )
+
+            # In-Browser Enrollment
+            with st.container(border=True):
+                render_panel_header_inline(
+                    "Enroll New Student (Browser)",
+                    "SFace needs 1–5 clear photos",
+                )
+                col_e1, col_e2 = st.columns(2)
+                with col_e1:
+                    enroll_roll = st.text_input("Roll Number", placeholder="e.g. CS105", key="enroll_roll")
+                with col_e2:
+                    enroll_name = st.text_input("Full Name (required for new student)", placeholder="e.g. Aarav Kumar", key="enroll_name")
+
+                col_src1, col_src2 = st.columns(2)
+                with col_src1:
+                    enroll_cam = st.camera_input("Capture Face Snapshot", key="enroll_cam")
+                with col_src2:
+                    enroll_uploads = st.file_uploader(
+                        "Or upload 1–5 face photos (JPG/PNG)",
+                        type=["jpg", "jpeg", "png"],
+                        accept_multiple_files=True,
+                        key="enroll_uploads",
+                    )
+
+                if st.button("Save Face Sample(s) & Train Model", type="primary"):
+                    roll_clean = enroll_roll.strip()
+                    name_clean = enroll_name.strip()
+                    frames = []
+                    if enroll_cam is not None:
+                        img = _decode_uploaded_image(enroll_cam)
+                        if img is not None:
+                            frames.append(img)
+                    for up in enroll_uploads or []:
+                        img = _decode_uploaded_image(up)
+                        if img is not None:
+                            frames.append(img)
+
+                    if not roll_clean:
+                        st.error("Roll Number is required.")
+                    elif not frames:
+                        st.error("Capture a camera snapshot or upload at least one face photo.")
+                    else:
+                        existing = get_student_by_roll(roll_clean)
+                        if existing:
+                            lid, roll_clean, final_name = existing
+                        elif not name_clean:
+                            st.error("Full Name is required when registering a new Roll Number.")
+                            lid = None
+                        else:
+                            lid = add_student(roll_clean, name_clean)
+                            final_name = name_clean
+
+                        if lid is not None:
+                            student_dir = os.path.join(DATASET_DIR, f"{lid}_{roll_clean}")
+                            next_idx = _next_sample_index(student_dir)
+                            saved_count = 0
+                            for frame in frames:
+                                ok, msg = save_face_sample_from_frame(frame, student_dir, next_idx + 1)
+                                if ok:
+                                    next_idx += 1
+                                    saved_count += 1
+                                else:
+                                    st.warning(msg)
+
+                            if saved_count > 0:
+                                with st.spinner("Updating face embeddings..."):
+                                    train_res = train_model(verbose=False)
+                                if train_res["ok"]:
+                                    st.success(f"Saved {saved_count} sample(s) for {final_name} ({roll_clean}). {train_res['message']}")
+                                    st.rerun()
+                                else:
+                                    st.warning(train_res["message"])
+
+            if st.button("Retrain Recognition Model"):
+                with st.spinner("Training face embeddings..."):
+                    result = train_model(verbose=False)
+                if result["ok"]:
+                    st.success(result["message"])
+                    st.rerun()
+                else:
+                    st.warning(result["message"])
+            st.caption("You can also capture 40 timed samples from your terminal with `python register_student.py`.")
+
+            if students:
+                roster_html = []
+                for label_id, roll_no, name, registered_on in students:
+                    is_present = label_id in present_label_ids
+                    sessions = sum(1 for r in all_rows if r[0] == label_id)
+                    samples = _sample_count(label_id, roll_no)
+                    roster_html.append(
+                        build_student_row_html(
+                            name=name,
+                            meta=f"Roll No: {roll_no} · ID #{label_id} · Enrolled {registered_on[:10]}",
+                            status_label="Present" if is_present else "Absent",
+                            status_tone="present" if is_present else "absent",
+                            extra_pills=[
+                                f"{samples} sample{'s' if samples != 1 else ''}",
+                                f"{sessions} session{'s' if sessions != 1 else ''}",
+                            ],
+                        )
+                    )
+                render_panel("Enrolled Student Roster", f"{total_students} total", "", "".join(roster_html))
+
+                with st.expander("Manage Enrolled Students (Edit / Delete)"):
+                    options = {f"{name} (Roll {roll_no}, ID #{lid})": (lid, roll_no, name) for lid, roll_no, name, _ in students}
+                    selected_label = st.selectbox("Select student", list(options.keys()))
+                    sel_id, sel_roll, sel_name = options[selected_label]
+
+                    new_roll = st.text_input("Roll Number", value=sel_roll, key=f"roll_{sel_id}")
+                    new_name = st.text_input("Full Name", value=sel_name, key=f"name_{sel_id}")
+
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        if st.button("Save Changes", key=f"save_{sel_id}", type="primary"):
+                            if not new_roll.strip() or not new_name.strip():
+                                st.error("Roll number and name cannot be empty.")
+                            else:
+                                try:
+                                    old_dir = os.path.join(DATASET_DIR, f"{sel_id}_{sel_roll}")
+                                    new_dir = os.path.join(DATASET_DIR, f"{sel_id}_{new_roll.strip()}")
+                                    update_student(sel_id, new_roll, new_name)
+                                    if old_dir != new_dir and os.path.isdir(old_dir):
+                                        os.rename(old_dir, new_dir)
+                                    st.success("Student updated. Click 'Retrain Recognition Model' to update labels.")
+                                    st.rerun()
+                                except sqlite3.IntegrityError:
+                                    st.error("Another student already has that roll number.")
+                    with c2:
+                        if st.button("Delete Student", key=f"del_{sel_id}"):
+                            delete_student(sel_id)
+                            student_dir = os.path.join(DATASET_DIR, f"{sel_id}_{sel_roll}")
+                            if os.path.isdir(student_dir):
+                                shutil.rmtree(student_dir, ignore_errors=True)
+                            st.warning("Student deleted. Click 'Retrain Recognition Model' to refresh the model.")
+                            st.rerun()
+
+                df_students = pd.DataFrame(students, columns=["Label ID", "Roll No", "Name", "Registered On"])
+                st.download_button(
+                    "Download Student Roster CSV",
+                    df_students.to_csv(index=False).encode("utf-8"),
+                    file_name="students.csv",
+                    mime="text/csv",
+                )
+            else:
+                st.info("No students enrolled yet. Enroll a student above or run `python register_student.py`.")

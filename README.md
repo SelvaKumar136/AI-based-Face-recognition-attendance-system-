@@ -1,119 +1,107 @@
-# AI-Based Face Recognition Attendance System
+# FaceAttend — AI Face Recognition Attendance System
 
-A real-time attendance system that detects and recognizes faces via webcam
-and automatically logs attendance to a database — no manual sign-in sheets.
+A real-time face recognition attendance system and **Campus Attendance Portal** built with **OpenCV YuNet + SFace**, **SQLite**, and **Streamlit**.
 
-## How it works (pipeline)
+## How It Works (Pipeline)
 
 ```
 Webcam Frame
    │
    ▼
-1. Face Detection  → Haar Cascade (cv2.CascadeClassifier)
-   │  finds bounding boxes of faces in the frame
+1. Face Detection   → YuNet CNN (cv2.FaceDetectorYN)
+   │                  finds face bounding box + 5 facial landmarks
    ▼
-2. Preprocessing   → crop to face → grayscale → resize (200x200)
-   │                 → histogram equalization (normalizes lighting)
+2. Face Alignment   → SFace alignCrop (112×112 aligned BGR face)
    ▼
-3. Face Recognition → LBPH (Local Binary Patterns Histogram)
-   │  cv2.face.LBPHFaceRecognizer_create()
-   │  compares the face against the trained model,
-   │  returns (predicted_label_id, distance)
+3. Feature Matching → SFace 128-D embeddings (cv2.FaceRecognizerSF)
+   │                  cosine similarity against trained student centroids
+   │                  (automatic Haar Cascade + LBPH fallback if ONNX absent)
    ▼
-4. Decision         → if distance < threshold → known student
+4. Decision         → if similarity >= 0.45 → Recognized Student
    │                  else → "Unknown"
    ▼
-5. Attendance Log   → SQLite (one row per student per day — no duplicates)
+5. Attendance Log   → SQLite with UNIQUE(label_id, date) constraint
    ▼
-6. Dashboard         → Streamlit app to view / export attendance as CSV
+6. Campus Portal    → Academic Light Streamlit dashboard + CSV export
 ```
 
 ## Tech Stack
 
-| Component         | Tool/Library                          |
-|--------------------|----------------------------------------|
-| Face detection     | OpenCV Haar Cascade                    |
-| Face recognition   | OpenCV LBPH (`opencv-contrib-python`)  |
-| Database           | SQLite                                 |
-| Dashboard          | Streamlit + Pandas                     |
+| Component        | Tool / Library                                      |
+|------------------|-----------------------------------------------------|
+| Face detection   | OpenCV **YuNet** (`face_detection_yunet_2023mar.onnx`) |
+| Face recognition | OpenCV **SFace** (`face_recognition_sface_2021dec.onnx`) |
+| Legacy fallback  | OpenCV Haar Cascade + LBPH                          |
+| Database         | SQLite (`attendance.db`)                            |
+| Dashboard        | Streamlit + Pandas (Academic Light theme)           |
 
 ## Project Structure
 
 ```
 face_attendance_system/
-├── config.py            # paths, thresholds, constants
-├── database.py          # SQLite schema + queries
-├── face_utils.py         # shared detection/recognition helpers
-├── register_student.py  # CLI: capture face samples for a new student
-├── train_model.py       # trains the LBPH model on captured samples
-├── mark_attendance.py   # live webcam attendance marking
-├── app.py               # Streamlit dashboard
-├── requirements.txt
-├── dataset/             # captured face images (created at runtime)
-├── trainer/             # trained model + label map (created at runtime)
-└── exports/             # CSV exports from the dashboard
+├── config.py               # Paths, branding, thresholds, capture settings
+├── download_models.py      # Downloads YuNet & SFace ONNX models into models/
+├── database.py             # SQLite schema, migrations, CRUD & queries
+├── face_utils.py           # YuNet + SFace engine & Haar + LBPH fallback
+├── register_student.py     # CLI: timed diverse face capture per student
+├── train_model.py          # Computes SFace centroids + LBPH fallback model
+├── mark_attendance.py      # Live webcam attendance marking
+├── ui_components.py        # Modular Academic Light UI components
+├── app.py                  # Streamlit Campus Attendance Portal
+├── .streamlit/config.toml  # Light theme configuration
+├── tests/                  # Unit tests (unittest)
+├── models/                 # Downloaded ONNX models (git-ignored)
+├── dataset/                # Captured face images per student (git-ignored)
+├── trainer/                # embeddings.npz, trainer.yml, labels.json (git-ignored)
+└── exports/                # Optional CSV snapshots (git-ignored)
 ```
 
 ## Setup
 
-```bash
-pip install -r requirements.txt
-```
+1. Install Python dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
+2. Download the YuNet & SFace ONNX models (~37 MB total):
+   ```bash
+   python download_models.py
+   ```
 
-> Note: this project needs a webcam connected to whichever machine you run
-> it on. It will NOT work inside a sandboxed/cloud environment without
-> camera access — run it on your laptop/PC.
+> Note: Webcam scripts (`register_student.py`, `mark_attendance.py`) require a camera connected to your local machine.
 
 ## Usage
 
-**1. Register a student** (run once per person):
+**1. Register a student:**
 ```bash
 python register_student.py
 ```
-Enter roll number and name, then look at the webcam while it captures ~60
-face samples.
+Enter roll number and full name, then move your head slightly while it captures 40 varied samples (spaced 0.25s apart).
 
-**2. Train the model** (run after registering one or more students):
+**2. Train the recognition model:**
 ```bash
 python train_model.py
 ```
+Generates `trainer/embeddings.npz` (SFace centroids), `trainer/trainer.yml` (LBPH fallback), and `trainer/labels.json`.
 
 **3. Run live attendance:**
 ```bash
 python mark_attendance.py
 ```
-Recognized faces are boxed in green with their name; unrecognized faces are
-boxed in red as "Unknown". Each student is marked present only once per day.
-Press `q` to quit.
+Recognized faces are labeled in green with their match score; unrecognized faces are boxed in red as `Unknown`. Press `q` to quit.
 
-**4. View the dashboard:**
+**4. Launch the Campus Portal (Student + Teacher Portals):**
 ```bash
 streamlit run app.py
 ```
-Shows today's attendance, full history, and registered students, with CSV
-export buttons.
+- **Student Portal:**
+  - **Face Check-In:** Snap a photo in the browser (`st.camera_input` or upload) to verify Face ID and mark today's attendance.
+  - **My Attendance:** Look up personal check-in history and attendance rate by Roll Number.
+- **Teacher Portal** *(PIN-protected; default demo PIN `1234`, override via `FACEATTEND_TEACHER_PIN`)*:
+  - **Overview / Today's Attendance / History & Reports:** KPI summary, 14-day attendance trend chart, search/date filters, and CSV exports.
+  - **Enroll & Manage:** Register students directly from browser snapshots/uploads, edit/delete enrollments, and retrain the model in one click.
 
-## Design Decisions Worth Knowing for a Viva/Interview
+## Running Tests
 
-- **Why Haar Cascade + LBPH instead of a deep learning model
-  (FaceNet/dlib)?** It's lightweight, doesn't need GPU or a heavy `dlib`
-  install (which is a common pain point on Windows), and is fast enough for
-  real-time use on a normal laptop. The tradeoff is it's less robust to
-  extreme pose/lighting variation than a deep embedding model — a good
-  "future improvement" to mention.
-- **Why mark attendance only once per day?** Prevents duplicate spam if a
-  student walks past the camera multiple times in one session.
-- **Why store raw face images in `dataset/` instead of just embeddings?**
-  Makes it possible to retrain with a different/better algorithm later
-  without needing to recapture data.
-- **Known limitations:** no liveness detection (a printed photo could fool
-  it), accuracy drops in poor lighting, and one face is trained on a single
-  fixed-size grayscale crop rather than learned embeddings.
-
-## Possible Extensions (good talking points)
-
-- Add liveness detection (blink detection) to prevent photo spoofing
-- Switch to a deep-learning embedding model (e.g., `face_recognition`/dlib
-  or FaceNet) for higher accuracy
-- Email/SMS alert to admin for unrecognized faces
-- Multi-camera support across multiple classrooms/entry points
+```bash
+python -m unittest discover -s tests -v
+```
