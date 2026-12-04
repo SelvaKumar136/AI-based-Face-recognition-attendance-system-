@@ -326,6 +326,29 @@ section[data-testid="stSidebar"] .stRadio div[role="radiogroup"] > label:has(inp
     background: #38bdf8;
     border-radius: 999px;
 }
+
+/* ── Mobile & Tablet Responsiveness ── */
+@media (max-width: 900px) {
+    .block-container { padding: 0.9rem 1rem 2rem !important; }
+    .kpi-grid, .kpi-grid.cols-3 {
+        grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+        gap: 10px !important;
+    }
+    .campus-header { padding: 14px 16px; }
+    .campus-title { font-size: 1.15rem; }
+}
+@media (max-width: 540px) {
+    .kpi-grid, .kpi-grid.cols-3 {
+        grid-template-columns: 1fr !important;
+    }
+    .att-row {
+        flex-wrap: wrap;
+    }
+    .att-right {
+        margin-left: 48px;
+        width: 100%;
+    }
+}
 </style>""",
         unsafe_allow_html=True,
     )

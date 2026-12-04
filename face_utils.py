@@ -70,6 +70,18 @@ def create_sface_recognizer():
     return cv2.FaceRecognizerSF.create(SFACE_MODEL_PATH, "")
 
 
+def resize_max_dim(bgr_frame, max_dim=960):
+    """Downscale high-resolution mobile photos so detection stays fast and memory-safe."""
+    if bgr_frame is None:
+        return None
+    h, w = bgr_frame.shape[:2]
+    largest = max(h, w)
+    if largest <= max_dim:
+        return bgr_frame
+    scale = max_dim / float(largest)
+    return cv2.resize(bgr_frame, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+
+
 def detect_faces_yunet(detector, bgr_frame):
     """Detect faces + 5 facial landmarks in a BGR frame. Returns Nx15 float array or empty list."""
     if detector is None or bgr_frame is None:
@@ -242,6 +254,8 @@ def recognize_face_in_frame(
     if bgr_frame is None:
         return {"status": "no_face", "label_id": None, "name": None, "score": None, "engine": None, "box": None, "annotated_bgr": None}
 
+    bgr_frame = resize_max_dim(bgr_frame, max_dim=960)
+
     if label_map is None:
         label_map = load_label_map()
 
@@ -306,7 +320,7 @@ def recognize_face_in_frame(
     return {"status": "unknown", "label_id": None, "name": None, "score": float(distance), "engine": "lbph", "box": box, "annotated_bgr": annotated}
 
 
-def save_face_sample_from_frame(bgr_frame, dest_dir, sample_idx):
+def save_face_sample_from_frame(bgr_frame, dest_dir, sample_idx, detector=None, sface=None):
     """
     Detect the primary face in a BGR image and save a cropped sample to dest_dir.
     Returns (saved: bool, message: str).
@@ -314,12 +328,13 @@ def save_face_sample_from_frame(bgr_frame, dest_dir, sample_idx):
     if bgr_frame is None:
         return False, "Empty image frame."
 
+    bgr_frame = resize_max_dim(bgr_frame, max_dim=960)
     os.makedirs(dest_dir, exist_ok=True)
     out_path = os.path.join(dest_dir, f"{sample_idx}.jpg")
 
     if sface_models_available():
-        detector = create_yunet_detector(score_threshold=0.6)
-        sface = create_sface_recognizer()
+        detector = detector or create_yunet_detector(score_threshold=0.6)
+        sface = sface or create_sface_recognizer()
         faces = detect_faces_yunet(detector, bgr_frame)
         if len(faces) == 0:
             return False, "No face detected in photo. Face the camera clearly with good lighting."

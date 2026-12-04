@@ -1,8 +1,9 @@
 """
 app.py — FaceAttend Campus Attendance Portal
-Dual-portal Streamlit application:
-  - Student Portal: Browser Face Check-In kiosk + personal attendance lookup
-  - Teacher Portal: PIN-protected analytics, reports, browser enrollment & model training
+Clean dual-portal architecture:
+  - Student Portal (Default Homepage): Face Check-In kiosk + My Attendance lookup
+    (zero admin/training controls exposed)
+  - Staff / Teacher Portal (PIN-Protected): Analytics, Reports, Browser Enrollment & Model Training
 """
 
 import html
@@ -34,6 +35,9 @@ from database import (
 )
 from face_utils import (
     sface_models_available,
+    create_yunet_detector,
+    create_sface_recognizer,
+    resize_max_dim,
     load_embeddings,
     load_recognizer,
     format_confidence,
@@ -56,14 +60,20 @@ st.set_page_config(
     page_title=f"FaceAttend — {INSTITUTE_NAME}",
     page_icon="🎓",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",
 )
 
-@st.cache_resource(show_spinner="Downloading face recognition ONNX models (first startup)...")
+
+@st.cache_resource(show_spinner="Initializing face recognition models...")
 def _bootstrap_models():
     if not sface_models_available():
-        return ensure_models()
-    return True
+        ensure_models()
+    if sface_models_available():
+        return (
+            create_yunet_detector(score_threshold=0.6),
+            create_sface_recognizer(),
+        )
+    return None, None
 
 
 def _get_teacher_pin():
@@ -74,7 +84,7 @@ def _get_teacher_pin():
 
 
 init_db()
-_bootstrap_models()
+detector_cached, sface_cached = _bootstrap_models()
 inject_academic_theme()
 
 
@@ -82,6 +92,8 @@ def _active_engine_status():
     labels, _ = load_embeddings()
     if sface_models_available() and labels is not None and len(labels) > 0:
         return "YuNet + SFace Active", f"128-D embeddings ({len(labels)} enrolled)"
+    if sface_models_available():
+        return "YuNet + SFace Ready", "Enroll first student to train"
     if load_recognizer() is not None:
         return "Haar + LBPH Fallback", "Legacy model loaded"
     return "Model Not Trained", "Enroll students & train model"
@@ -109,7 +121,8 @@ def _decode_uploaded_image(uploaded_file):
     if uploaded_file is None:
         return None
     raw_bytes = np.frombuffer(uploaded_file.getvalue(), dtype=np.uint8)
-    return cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
+    img = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
+    return resize_max_dim(img, max_dim=960)
 
 
 def _save_export_csv(df, filename):
@@ -135,93 +148,111 @@ total_records = len(all_rows)
 unique_days = len({r[3] for r in all_rows}) if all_rows else 0
 present_label_ids = {r[0] for r in today_rows}
 
+if "portal_mode" not in st.session_state:
+    st.session_state["portal_mode"] = "student"
 if "teacher_authenticated" not in st.session_state:
     st.session_state["teacher_authenticated"] = False
 
-engine_title, engine_sub = _active_engine_status()
+# ── Top Navigation Bar (Works identically on Desktop & Mobile) ─────────────────
+nav_col1, nav_col2, nav_col3 = st.columns([4, 1.3, 1.3])
+with nav_col1:
+    st.markdown(
+        f'<div style="font-size:0.85rem;font-weight:700;color:#0f2942;padding-top:6px;">'
+        f"🎓 FaceAttend &nbsp;·&nbsp; {html.escape(INSTITUTE_NAME)}</div>",
+        unsafe_allow_html=True,
+    )
+with nav_col2:
+    if st.button(
+        "🎓 Student Portal",
+        type="primary" if st.session_state["portal_mode"] == "student" else "secondary",
+        width="stretch",
+    ):
+        st.session_state["portal_mode"] = "student"
+        st.rerun()
+with nav_col3:
+    if st.button(
+        "👩‍🏫 Staff Portal",
+        type="primary" if st.session_state["portal_mode"] == "teacher" else "secondary",
+        width="stretch",
+    ):
+        st.session_state["portal_mode"] = "teacher"
+        st.rerun()
 
-# ── Sidebar ────────────────────────────────────────────────────────────────────
+# ── Sidebar (Role-specific, never leaks Staff/Training info to Students) ───────
 with st.sidebar:
     st.markdown(
         '<div class="sidebar-brand">'
         '<div class="sidebar-brand-title">🎓 FaceAttend</div>'
         f'<div class="sidebar-brand-sub">{html.escape(INSTITUTE_NAME)}</div>'
-        "</div>"
-        '<div class="sidebar-nav-label">Select Portal</div>',
-        unsafe_allow_html=True,
-    )
-
-    portal = st.radio(
-        "Portal",
-        ["🎓 Student Portal", "👩‍🏫 Teacher Portal"],
-        label_visibility="collapsed",
-    )
-
-    st.markdown('<div class="sidebar-nav-label" style="margin-top:14px;">Navigation</div>', unsafe_allow_html=True)
-
-    if portal == "🎓 Student Portal":
-        student_page = st.radio(
-            "Student Navigation",
-            ["Face Check-In", "My Attendance"],
-            label_visibility="collapsed",
-        )
-        teacher_page = None
-    else:
-        student_page = None
-        if st.session_state["teacher_authenticated"]:
-            teacher_page = st.radio(
-                "Teacher Navigation",
-                ["Overview", "Today's Attendance", "History & Reports", "Enroll & Manage"],
-                label_visibility="collapsed",
-            )
-        else:
-            teacher_page = "Locked"
-
-    st.markdown(
-        '<div class="sidebar-engine-box">'
-        f'<div class="sidebar-engine-title">● {html.escape(engine_title)}</div>'
-        f'<div class="sidebar-engine-sub">{html.escape(engine_sub)}</div>'
-        "</div>"
-        '<div style="margin-top:16px;padding:0 2px;">'
-        '<div style="display:flex;justify-content:space-between;font-size:0.76rem;">'
-        f'<span>Today\'s Rate</span><strong>{att_pct}% ({present_today}/{total_students})</strong>'
-        "</div>"
-        f'<div class="progress-track"><div class="progress-fill" style="width:{att_pct}%;"></div></div>'
         "</div>",
         unsafe_allow_html=True,
     )
 
-    if portal == "👩‍🏫 Teacher Portal" and st.session_state["teacher_authenticated"]:
-        st.markdown("<div style='height:14px'></div>", unsafe_allow_html=True)
-        if st.button("Lock Teacher Portal", width="stretch"):
-            st.session_state["teacher_authenticated"] = False
-            st.rerun()
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# PORTAL 1: STUDENT PORTAL
-# ══════════════════════════════════════════════════════════════════════════════
-if portal == "🎓 Student Portal":
-
-    # ── Student Page 1: Face Check-In Kiosk ───────────────────────────────────
-    if student_page == "Face Check-In":
-        render_header(
-            "Student Face Check-In",
-            f"{INSTITUTE_NAME} · Look at the camera to verify your Face ID and mark attendance",
-            f"{today_display} · {now_str}",
+    if st.session_state["portal_mode"] == "student":
+        st.markdown('<div class="sidebar-nav-label">Student Kiosk</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="sidebar-engine-box">'
+            '<div class="sidebar-engine-title">● Check-In Open</div>'
+            '<div class="sidebar-engine-sub">Capture your photo to mark attendance or look up your record by Roll Number.</div>'
+            "</div>",
+            unsafe_allow_html=True,
         )
+    else:
+        st.markdown('<div class="sidebar-nav-label">Staff / Teacher Portal</div>', unsafe_allow_html=True)
+        if st.session_state["teacher_authenticated"]:
+            engine_title, engine_sub = _active_engine_status()
+            st.markdown(
+                '<div class="sidebar-engine-box">'
+                f'<div class="sidebar-engine-title">● {html.escape(engine_title)}</div>'
+                f'<div class="sidebar-engine-sub">{html.escape(engine_sub)}</div>'
+                "</div>"
+                '<div style="margin-top:16px;padding:0 2px;">'
+                '<div style="display:flex;justify-content:space-between;font-size:0.76rem;">'
+                f'<span>Today\'s Rate</span><strong>{att_pct}% ({present_today}/{total_students})</strong>'
+                "</div>"
+                f'<div class="progress-track"><div class="progress-fill" style="width:{att_pct}%;"></div></div>'
+                "</div>",
+                unsafe_allow_html=True,
+            )
+            st.markdown("<div style='height:14px'></div>", unsafe_allow_html=True)
+            if st.button("Lock Staff Portal", width="stretch"):
+                st.session_state["teacher_authenticated"] = False
+                st.session_state["portal_mode"] = "student"
+                st.rerun()
+        else:
+            st.markdown(
+                '<div class="sidebar-engine-box">'
+                '<div class="sidebar-engine-title">🔒 Restricted Area</div>'
+                '<div class="sidebar-engine-sub">Enter faculty passcode to access analytics and enrollment.</div>'
+                "</div>",
+                unsafe_allow_html=True,
+            )
 
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PORTAL 1: STUDENT PORTAL (Default Homepage — No Staff/Training Controls)
+# ══════════════════════════════════════════════════════════════════════════════
+if st.session_state["portal_mode"] == "student":
+    render_header(
+        "Student Attendance Kiosk",
+        f"{INSTITUTE_NAME} · Verify your Face ID to mark attendance or view your record",
+        f"{today_display} · {now_str}",
+    )
+
+    tab_checkin, tab_lookup = st.tabs(["📸  Face Check-In", "📋  My Attendance"])
+
+    with tab_checkin:
         col_cam, col_res = st.columns([3, 2], gap="large")
         captured_img = None
 
         with col_cam:
             with st.container(border=True):
-                render_panel_header_inline("Camera Verification", engine_title)
+                render_panel_header_inline("Camera Verification", "Face ID Check-In")
                 cam_photo = st.camera_input(
                     "Position your face clearly in the frame and click Take Photo",
                     key="student_checkin_cam",
                 )
-                with st.expander("Or upload a face photo (testing / no webcam)"):
+                with st.expander("Or upload a face photo"):
                     uploaded_photo = st.file_uploader(
                         "Upload JPG/PNG photo",
                         type=["jpg", "jpeg", "png"],
@@ -241,13 +272,17 @@ if portal == "🎓 Student Portal":
                     st.markdown(
                         '<div class="empty-box">'
                         "<strong>Ready for Face Verification</strong>"
-                        "Capture your photo on the left to automatically log today's attendance."
+                        "Take a photo on the left to automatically log today's attendance."
                         "</div>",
                         unsafe_allow_html=True,
                     )
-                    st.info("Tip: Remove face coverings, face good lighting, and ensure you are enrolled.")
+                    st.info("Tip: Face good lighting directly and remove face coverings.")
                 else:
-                    result = recognize_face_in_frame(captured_img)
+                    result = recognize_face_in_frame(
+                        captured_img,
+                        detector=detector_cached,
+                        sface=sface_cached,
+                    )
                     if result["annotated_bgr"] is not None:
                         st.image(
                             cv2.cvtColor(result["annotated_bgr"], cv2.COLOR_BGR2RGB),
@@ -261,10 +296,7 @@ if portal == "🎓 Student Portal":
                         name = result["name"]
                         score = result["score"]
                         eng = result["engine"]
-                        student_row = get_student_by_roll(
-                            next((r[1] for r in students if r[0] == lid), "")
-                        )
-                        roll_no = student_row[1] if student_row else str(lid)
+                        roll_no = next((r[1] for r in students if r[0] == lid), str(lid))
 
                         was_new = mark_attendance(lid, score, engine=eng)
                         if was_new:
@@ -273,7 +305,7 @@ if portal == "🎓 Student Portal":
                             )
                         else:
                             st.info(
-                                f"Welcome back, **{name}** (Roll: {roll_no}). You are already marked present today."
+                                f"Welcome back, **{name}** (Roll: {roll_no}). Already marked present today."
                             )
 
                         row_html = build_student_row_html(
@@ -287,25 +319,18 @@ if portal == "🎓 Student Portal":
 
                     elif status == "unknown":
                         st.error(
-                            "Face not recognized. Please retry in better lighting or ask your teacher to enroll you."
+                            "Face not recognized. Please retry in better lighting or contact faculty."
                         )
                     elif status == "no_face":
                         st.warning(
                             "No face detected in the photo. Please look directly at the camera and try again."
                         )
                     else:
-                        st.warning(
-                            "No trained recognition model is available yet. Ask a teacher to enroll and train the model."
+                        st.info(
+                            "Attendance check-in is not active yet. Please contact your faculty/staff."
                         )
 
-    # ── Student Page 2: My Attendance Lookup ──────────────────────────────────
-    elif student_page == "My Attendance":
-        render_header(
-            "My Attendance Record",
-            f"{INSTITUTE_NAME} · Check your personal attendance history",
-            f"{today_display} · {now_str}",
-        )
-
+    with tab_lookup:
         roll_query = st.text_input(
             "Enter your Roll Number",
             placeholder="e.g. 1 or CS101",
@@ -313,7 +338,7 @@ if portal == "🎓 Student Portal":
         ).strip()
 
         if not roll_query:
-            st.info("Enter your Roll Number above to view your personal attendance rate and check-in history.")
+            st.info("Enter your Roll Number above to view your attendance rate and check-in history.")
         else:
             student = get_student_by_roll(roll_query)
             if student is None:
@@ -364,37 +389,53 @@ if portal == "🎓 Student Portal":
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# PORTAL 2: TEACHER PORTAL
+# PORTAL 2: STAFF / TEACHER PORTAL (PIN-Protected)
 # ══════════════════════════════════════════════════════════════════════════════
 else:
     if not st.session_state["teacher_authenticated"]:
         render_header(
-            "Teacher Portal Sign-In",
-            f"{INSTITUTE_NAME} · Restricted to faculty & administrators",
+            "Staff & Faculty Sign-In",
+            f"{INSTITUTE_NAME} · Restricted to teachers & administrators",
             "Protected Access",
         )
         with st.container(border=True):
-            st.subheader("Enter Faculty Passcode")
-            pin_input = st.text_input("Passcode", type="password", placeholder="Enter teacher PIN")
-            if st.button("Unlock Teacher Portal", type="primary"):
-                if pin_input == _get_teacher_pin():
-                    st.session_state["teacher_authenticated"] = True
+            st.subheader("Enter Staff Passcode")
+            pin_input = st.text_input("Passcode", type="password", placeholder="Enter staff PIN")
+            c_unlock, c_back, _ = st.columns([1.3, 1.3, 3])
+            with c_unlock:
+                if st.button("Unlock Staff Portal", type="primary", width="stretch"):
+                    if pin_input == _get_teacher_pin():
+                        st.session_state["teacher_authenticated"] = True
+                        st.rerun()
+                    else:
+                        st.error("Incorrect passcode. Please try again.")
+            with c_back:
+                if st.button("Back to Student Portal", width="stretch"):
+                    st.session_state["portal_mode"] = "student"
                     st.rerun()
-                else:
-                    st.error("Incorrect passcode. Please try again.")
-            st.caption("Demo passcode: `1234` (override via `FACEATTEND_TEACHER_PIN` environment variable).")
+            st.caption("Demo passcode: `1234` (override via `FACEATTEND_TEACHER_PIN`).")
     else:
+        engine_title, engine_sub = _active_engine_status()
+
+        active_teacher_page = st.radio(
+            "Staff Section",
+            ["Overview", "Today's Attendance", "History & Reports", "Enroll & Manage"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="staff_top_nav",
+        )
+
         header_meta = {
             "Overview": ("Campus Attendance Overview", f"{INSTITUTE_NAME} · Faculty Dashboard"),
             "Today's Attendance": ("Daily Attendance Roll", f"Session Date: {today_display}"),
             "History & Reports": ("Attendance History & Exports", "Search, filter, and download official logs"),
             "Enroll & Manage": ("Enroll Students & Manage Model", "Register faces in browser or manage roster"),
         }
-        h_title, h_sub = header_meta[teacher_page]
+        h_title, h_sub = header_meta[active_teacher_page]
         render_header(h_title, h_sub, f"{today_display} · {now_str}")
 
         # ── Teacher Page 1: Overview ──────────────────────────────────────────
-        if teacher_page == "Overview":
+        if active_teacher_page == "Overview":
             render_kpi_grid(
                 [
                     {"label": "Enrolled Students", "value": total_students, "note": "Registered in portal", "tone": "navy"},
@@ -423,7 +464,7 @@ else:
                     badge_tone="green",
                     body_html=present_html,
                     empty_title="No check-ins recorded today",
-                    empty_desc="Students can check in via Student Portal or python mark_attendance.py.",
+                    empty_desc="Students can check in via the Student Portal.",
                 )
 
             with col_a:
@@ -444,7 +485,7 @@ else:
                     body_html=absent_html,
                     empty_title="No students enrolled" if total_students == 0 else "100% Attendance",
                     empty_desc=(
-                        "Enroll students in Enroll & Manage or python register_student.py."
+                        "Go to Enroll & Manage to register students."
                         if total_students == 0
                         else "All enrolled students are present today."
                     ),
@@ -490,7 +531,7 @@ else:
                     '<div class="att-row"><div><div class="att-name">2. Feature Embedding</div>'
                     '<div class="att-meta">SFace 128-D cosine matching (LBPH fallback)</div></div></div>'
                     '<div class="att-row"><div><div class="att-name">3. Dual Access Mode</div>'
-                    '<div class="att-meta">Browser Student Kiosk + CLI webcam support</div></div></div>'
+                    '<div class="att-meta">Student Kiosk + PIN-protected Staff Portal</div></div></div>'
                 )
                 render_panel(
                     title="Recognition Pipeline",
@@ -499,7 +540,7 @@ else:
                 )
 
         # ── Teacher Page 2: Today's Attendance ────────────────────────────────
-        elif teacher_page == "Today's Attendance":
+        elif active_teacher_page == "Today's Attendance":
             render_kpi_grid(
                 [
                     {"label": "Present Today", "value": present_today, "note": "Verified check-ins", "tone": "green"},
@@ -567,7 +608,7 @@ else:
                     st.success("All enrolled students are present today.")
 
         # ── Teacher Page 3: History & Reports ─────────────────────────────────
-        elif teacher_page == "History & Reports":
+        elif active_teacher_page == "History & Reports":
             render_kpi_grid(
                 [
                     {"label": "Total Records", "value": total_records, "note": "Logged check-ins", "tone": "navy"},
@@ -628,17 +669,24 @@ else:
                 st.info("No attendance records yet.")
 
         # ── Teacher Page 4: Enroll & Manage ───────────────────────────────────
-        elif teacher_page == "Enroll & Manage":
+        elif active_teacher_page == "Enroll & Manage":
+            if "enroll_feedback" in st.session_state:
+                level, msg = st.session_state.pop("enroll_feedback")
+                if level == "success":
+                    st.success(msg)
+                else:
+                    st.warning(msg)
+
+            engine_kpi_val = "SFace" if sface_models_available() else "LBPH"
             render_kpi_grid(
                 [
                     {"label": "Enrolled Students", "value": total_students, "note": "Active roster", "tone": "navy"},
                     {"label": "Present Today", "value": present_today, "note": "Checked in today", "tone": "green"},
-                    {"label": "Recognition Engine", "value": "SFace" if "SFace" in engine_title else "LBPH", "note": engine_sub, "tone": "amber"},
+                    {"label": "Recognition Engine", "value": engine_kpi_val, "note": engine_sub, "tone": "amber"},
                 ],
                 cols=3,
             )
 
-            # In-Browser Enrollment
             with st.container(border=True):
                 render_panel_header_inline(
                     "Enroll New Student (Browser)",
@@ -694,7 +742,13 @@ else:
                             next_idx = _next_sample_index(student_dir)
                             saved_count = 0
                             for frame in frames:
-                                ok, msg = save_face_sample_from_frame(frame, student_dir, next_idx + 1)
+                                ok, msg = save_face_sample_from_frame(
+                                    frame,
+                                    student_dir,
+                                    next_idx + 1,
+                                    detector=detector_cached,
+                                    sface=sface_cached,
+                                )
                                 if ok:
                                     next_idx += 1
                                     saved_count += 1
@@ -703,18 +757,25 @@ else:
 
                             if saved_count > 0:
                                 with st.spinner("Updating face embeddings..."):
-                                    train_res = train_model(verbose=False)
+                                    train_res = train_model(
+                                        verbose=False,
+                                        detector=detector_cached,
+                                        sface=sface_cached,
+                                    )
                                 if train_res["ok"]:
-                                    st.success(f"Saved {saved_count} sample(s) for {final_name} ({roll_clean}). {train_res['message']}")
-                                    st.rerun()
+                                    st.session_state["enroll_feedback"] = (
+                                        "success",
+                                        f"Saved {saved_count} sample(s) for {final_name} ({roll_clean}). {train_res['message']}",
+                                    )
                                 else:
-                                    st.warning(train_res["message"])
+                                    st.session_state["enroll_feedback"] = ("warning", train_res["message"])
+                                st.rerun()
 
             if st.button("Retrain Recognition Model"):
                 with st.spinner("Training face embeddings..."):
-                    result = train_model(verbose=False)
+                    result = train_model(verbose=False, detector=detector_cached, sface=sface_cached)
                 if result["ok"]:
-                    st.success(result["message"])
+                    st.session_state["enroll_feedback"] = ("success", result["message"])
                     st.rerun()
                 else:
                     st.warning(result["message"])
@@ -760,7 +821,10 @@ else:
                                     update_student(sel_id, new_roll, new_name)
                                     if old_dir != new_dir and os.path.isdir(old_dir):
                                         os.rename(old_dir, new_dir)
-                                    st.success("Student updated. Click 'Retrain Recognition Model' to update labels.")
+                                    st.session_state["enroll_feedback"] = (
+                                        "success",
+                                        "Student updated. Click 'Retrain Recognition Model' to update labels.",
+                                    )
                                     st.rerun()
                                 except sqlite3.IntegrityError:
                                     st.error("Another student already has that roll number.")
@@ -770,7 +834,10 @@ else:
                             student_dir = os.path.join(DATASET_DIR, f"{sel_id}_{sel_roll}")
                             if os.path.isdir(student_dir):
                                 shutil.rmtree(student_dir, ignore_errors=True)
-                            st.warning("Student deleted. Click 'Retrain Recognition Model' to refresh the model.")
+                            st.session_state["enroll_feedback"] = (
+                                "warning",
+                                "Student deleted. Click 'Retrain Recognition Model' to refresh the model.",
+                            )
                             st.rerun()
 
                 df_students = pd.DataFrame(students, columns=["Label ID", "Roll No", "Name", "Registered On"])

@@ -28,19 +28,19 @@ from face_utils import (
 )
 
 
-def train_model(dataset_dir=DATASET_DIR, db_path=DB_PATH, verbose=True):
-    """Train SFace embeddings (and LBPH fallback) for all enrolled students."""
+def train_model(dataset_dir=DATASET_DIR, db_path=DB_PATH, verbose=True, detector=None, sface=None):
+    """Train SFace embeddings (or LBPH fallback if ONNX models are absent) for all enrolled students."""
     init_db(db_path=db_path)
     students = get_all_students(db_path=db_path)
     if not students:
-        msg = "No students registered yet. Run register_student.py first."
+        msg = "No students registered yet. Enroll a student first."
         if verbose:
             print(msg)
         return {"ok": False, "students": 0, "images": 0, "engine": None, "message": msg}
 
     use_sface = sface_models_available()
-    detector = create_yunet_detector(input_size=(200, 200), score_threshold=0.5) if use_sface else None
-    sface = create_sface_recognizer() if use_sface else None
+    detector = (detector or create_yunet_detector(input_size=(200, 200), score_threshold=0.5)) if use_sface else None
+    sface = (sface or create_sface_recognizer()) if use_sface else None
 
     centroids_by_label = {}
     lbph_faces = []
@@ -102,16 +102,17 @@ def train_model(dataset_dir=DATASET_DIR, db_path=DB_PATH, verbose=True):
             print(msg)
         return {"ok": False, "students": 0, "images": 0, "engine": None, "message": msg}
 
-    # Always save label map & LBPH fallback
+    # Always save label map
     save_label_map(label_to_name)
-    lbph = create_recognizer()
-    lbph.train(lbph_faces, np.array(lbph_labels))
-    lbph.write(TRAINER_MODEL_PATH)
 
     engine_used = "lbph"
     if use_sface and centroids_by_label:
         save_embeddings(centroids_by_label)
         engine_used = "sface"
+    else:
+        lbph = create_recognizer()
+        lbph.train(lbph_faces, np.array(lbph_labels))
+        lbph.write(TRAINER_MODEL_PATH)
 
     msg = f"Training complete ({engine_used.upper()}): {total_images} images across {len(label_to_name)} student(s)."
     if verbose:

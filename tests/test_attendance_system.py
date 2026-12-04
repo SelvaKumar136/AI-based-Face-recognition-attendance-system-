@@ -96,6 +96,15 @@ class TestFaceUtils(unittest.TestCase):
         self.assertEqual(face_utils.format_confidence(52.34, "lbph"), "Dist 52.3")
         self.assertEqual(face_utils.format_confidence(None, "sface"), "—")
 
+    def test_resize_max_dim_downscales_mobile_photos(self):
+        huge = np.zeros((3000, 2000, 3), dtype=np.uint8)
+        resized = face_utils.resize_max_dim(huge, max_dim=960)
+        self.assertEqual(resized.shape, (960, 640, 3))
+
+        small = np.zeros((480, 640, 3), dtype=np.uint8)
+        untouched = face_utils.resize_max_dim(small, max_dim=960)
+        self.assertEqual(untouched.shape, (480, 640, 3))
+
     def test_sface_models_and_matching_if_available(self):
         if not face_utils.sface_models_available():
             self.skipTest("ONNX models not downloaded in environment")
