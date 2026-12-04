@@ -58,9 +58,9 @@ def create_yunet_detector(input_size=(640, 480), score_threshold=0.70):
         YUNET_MODEL_PATH,
         "",
         input_size,
-        score_threshold=score_threshold,
-        nms_threshold=0.3,
-        top_k=5000,
+        score_threshold,
+        0.3,
+        5000,
     )
 
 

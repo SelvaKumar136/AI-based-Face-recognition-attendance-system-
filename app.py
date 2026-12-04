@@ -66,13 +66,16 @@ st.set_page_config(
 
 @st.cache_resource(show_spinner="Initializing face recognition models...")
 def _bootstrap_models():
-    if not sface_models_available():
-        ensure_models()
-    if sface_models_available():
-        return (
-            create_yunet_detector(score_threshold=0.6),
-            create_sface_recognizer(),
-        )
+    try:
+        if not sface_models_available():
+            ensure_models()
+        if sface_models_available():
+            return (
+                create_yunet_detector(score_threshold=0.6),
+                create_sface_recognizer(),
+            )
+    except Exception:
+        return None, None
     return None, None
 
 
